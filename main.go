@@ -1,0 +1,1807 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+)
+
+const refreshEvery = 15 * time.Second
+
+// ---------- messages ----------
+
+type scanDoneMsg struct {
+	networks []Network
+	iface    InterfaceInfo
+	profiles []WiFiProfile
+	profErr  error
+	audit    *AuditInfo
+	at       time.Time
+	err      error
+}
+
+type sweepDoneMsg struct {
+	lan LANInfo
+}
+
+type connectDoneMsg struct {
+	ssid         string
+	err          error
+	disconnected bool
+}
+
+type tickMsg time.Time
+
+// ---------- model ----------
+
+type tabID int
+
+const (
+	tabNetworks tabID = iota
+	tabSaved
+	tabAudit
+	tabSurround
+)
+
+type model struct {
+	networks []Network
+	iface    InterfaceInfo
+	profiles []WiFiProfile
+	profErr  error
+	audit    *AuditInfo
+	sweeping bool
+
+	tab         tabID
+	cursor      int // selected row in the Networks tab
+	savedCur    int // selected row in the Saved Wi-Fi tab
+	surroundCur int // selected row in the Surrounding tab
+	auditScroll int // first visible line in the Audit tab
+	showPass    bool
+	showNetPass bool // reveal saved password for the selected network
+	splash      bool // show the welcome page until a key is pressed
+
+	width    int
+	height   int
+	lastScan time.Time
+	err      error
+	scanning bool
+
+	promptActive bool
+	promptSSID   string
+	promptSec    string
+	promptInput  string
+	promptErr    string
+	connecting   bool
+	statusMsg    string
+	statusMsgAt  time.Time
+}
+
+func newModel() model { return model{width: 120, height: 40, scanning: true, splash: true} }
+
+func (m model) Init() tea.Cmd { return tea.Batch(scanCmd(), tickCmd()) }
+
+func scanCmd() tea.Cmd {
+	return func() tea.Msg {
+		nets, iface, err := ScanWiFi()
+		profiles, profErr := ScanProfiles()
+		var audit *AuditInfo
+		if err == nil {
+			audit = buildAudit(nets, iface, profiles)
+		}
+		return scanDoneMsg{
+			networks: nets,
+			iface:    iface,
+			profiles: profiles,
+			profErr:  profErr,
+			audit:    audit,
+			at:       time.Now(),
+			err:      err,
+		}
+	}
+}
+
+func sweepCmd(ifName string) tea.Cmd {
+	return func() tea.Msg {
+		return sweepDoneMsg{lan: SweepLAN(ifName)}
+	}
+}
+
+func tickCmd() tea.Cmd {
+	return tea.Tick(refreshEvery, func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+func nextTab(t tabID) tabID { return (t + 1) % 4 }
+func prevTab(t tabID) tabID { return (t + 3) % 4 }
+
+func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+
+	case tea.KeyMsg:
+		if m.splash {
+			if msg.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
+			m.splash = false
+			return m, nil
+		}
+		if m.promptActive {
+			return m.handlePromptKey(msg)
+		}
+		switch msg.String() {
+		case "ctrl+c", "q":
+			return m, tea.Quit
+		case "1":
+			m.tab = tabNetworks
+		case "2":
+			m.tab = tabSaved
+		case "3":
+			m.tab = tabAudit
+		case "4":
+			m.tab = tabSurround
+		case "tab":
+			m.tab = nextTab(m.tab)
+		case "shift+tab":
+			m.tab = prevTab(m.tab)
+		case "r":
+			if !m.scanning {
+				m.scanning = true
+				return m, scanCmd()
+			}
+		case "p":
+			switch m.tab {
+			case tabSaved:
+				m.showPass = !m.showPass
+			case tabNetworks, tabSurround:
+				m.showNetPass = !m.showNetPass
+			}
+		case "s":
+			canSweep := m.tab == tabAudit || m.selectedConnected()
+			if canSweep && !m.sweeping && m.iface.Name != "" {
+				m.sweeping = true
+				return m, sweepCmd(m.iface.Name)
+			}
+		case "enter":
+			if m.tab == tabSurround && !m.connecting {
+				return m.beginConnect()
+			}
+		case "d":
+			if m.tab == tabSurround && m.iface.Connected && !m.connecting && m.iface.Name != "" {
+				m.connecting = true
+				m.statusMsg = "Disconnecting…"
+				m.statusMsgAt = time.Now()
+				return m, disconnectCmd(m.iface.Name)
+			}
+		case "o":
+			if m.tab == tabAudit {
+				if m.audit == nil || m.audit.LAN.Gateway == "" {
+					m.statusMsg = "No router gateway found. Connect to Wi-Fi, then rescan."
+					m.statusMsgAt = time.Now()
+				} else {
+					adminURL := "https://" + m.audit.LAN.Gateway + "/"
+					m.statusMsgAt = time.Now()
+					if err := OpenBrowser(adminURL); err != nil {
+						m.statusMsg = "Could not open the browser: " + err.Error()
+					} else {
+						m.statusMsg = "Opened router admin page in your browser: " + adminURL
+					}
+				}
+			}
+		case "up", "k":
+			if m.tab == tabAudit {
+				if m.auditScroll > 0 {
+					m.auditScroll--
+				}
+			} else {
+				m.moveCursor(-1)
+			}
+		case "down", "j":
+			if m.tab == tabAudit {
+				m.auditScroll++
+			} else {
+				m.moveCursor(1)
+			}
+		case "g", "home":
+			if m.tab == tabAudit {
+				m.auditScroll = 0
+			} else {
+				m.setCursor(0)
+			}
+		case "G", "end":
+			if m.tab == tabAudit {
+				m.auditScroll = 1 << 20
+			} else {
+				m.setCursor(m.tabLen() - 1)
+			}
+		}
+
+	case scanDoneMsg:
+		m.scanning = false
+		m.sweeping = false
+		m.lastScan = msg.at
+		m.err = msg.err
+		m.iface = msg.iface
+		m.networks = msg.networks
+		m.profiles = msg.profiles
+		m.profErr = msg.profErr
+		m.audit = msg.audit
+		if m.cursor >= len(m.networks) {
+			m.cursor = len(m.networks) - 1
+		}
+		if m.cursor < 0 {
+			m.cursor = 0
+		}
+		if m.savedCur >= len(m.profiles) {
+			m.savedCur = len(m.profiles) - 1
+		}
+		if m.savedCur < 0 {
+			m.savedCur = 0
+		}
+		if n := len(m.surroundingEntries()); m.surroundCur >= n {
+			m.surroundCur = n - 1
+		}
+		if m.surroundCur < 0 {
+			m.surroundCur = 0
+		}
+
+	case connectDoneMsg:
+		m.connecting = false
+		switch {
+		case msg.err != nil:
+			m.statusMsg = "Action failed: " + msg.err.Error()
+		case msg.disconnected:
+			m.statusMsg = "Disconnected. You are no longer connected to Wi-Fi."
+		default:
+			m.statusMsg = "Connect request sent for " + msg.ssid + ". Checking the connection…"
+		}
+		m.statusMsgAt = time.Now()
+		if !m.scanning {
+			m.scanning = true
+			return m, scanCmd()
+		}
+
+	case sweepDoneMsg:
+		m.sweeping = false
+		if m.audit != nil {
+			m.audit.LAN = msg.lan
+		}
+
+	case tickMsg:
+		cmds := []tea.Cmd{tickCmd()}
+		if !m.scanning {
+			m.scanning = true
+			cmds = append(cmds, scanCmd())
+		}
+		return m, tea.Batch(cmds...)
+	}
+	return m, nil
+}
+
+// selectedConnected reports whether the selected Networks row is the network
+// this PC is connected to.
+func (m model) selectedConnected() bool {
+	switch m.tab {
+	case tabNetworks:
+		return m.cursor >= 0 && m.cursor < len(m.networks) && m.networks[m.cursor].Connected
+	case tabSurround:
+		entries := m.surroundingEntries()
+		return m.surroundCur >= 0 && m.surroundCur < len(entries) && entries[m.surroundCur].Connected
+	}
+	return false
+}
+
+// savedProfileFor returns the profile saved on this PC that matches ssid.
+func (m model) savedProfileFor(ssid string) *WiFiProfile {
+	if ssid == "" {
+		return nil
+	}
+	for i := range m.profiles {
+		if strings.EqualFold(m.profiles[i].Name, ssid) {
+			return &m.profiles[i]
+		}
+	}
+	return nil
+}
+
+func (m model) tabLen() int {
+	switch m.tab {
+	case tabSaved:
+		return len(m.profiles)
+	case tabAudit:
+		return 0
+	case tabSurround:
+		return len(m.surroundingEntries())
+	}
+	return len(m.networks)
+}
+
+func (m *model) cur() *int {
+	switch m.tab {
+	case tabSaved:
+		return &m.savedCur
+	case tabSurround:
+		return &m.surroundCur
+	}
+	return &m.cursor
+}
+
+// apEntry is one access point row in the Surrounding tab.
+type apEntry struct {
+	SSID       string
+	Security   string
+	Encryption string
+	AP         AccessPoint
+	Connected  bool
+	Saved      bool
+	NetIdx     int
+}
+
+// surroundingEntries flattens every visible network into one row per access
+// point (BSSID), sorted by signal strength.
+func (m model) surroundingEntries() []apEntry {
+	var out []apEntry
+	for ni := range m.networks {
+		n := &m.networks[ni]
+		saved := m.savedProfileFor(n.SSID) != nil
+		for _, ap := range n.APs {
+			conn := n.Connected && (m.iface.BSSID == "" || strings.EqualFold(ap.BSSID, m.iface.BSSID))
+			out = append(out, apEntry{
+				SSID:       n.SSID,
+				Security:   n.Security,
+				Encryption: n.Encryption,
+				AP:         ap,
+				Connected:  conn,
+				Saved:      saved,
+				NetIdx:     ni,
+			})
+		}
+	}
+
+	// If the adapter reports a connected network but no row matched its BSSID,
+	// mark the strongest access point of that network as connected.
+	found := false
+	for i := range out {
+		if out[i].Connected {
+			found = true
+			break
+		}
+	}
+	if m.iface.Connected && !found {
+		bestIdx, bestBSSID, bestSignal := -1, "", -1
+		for ni := range m.networks {
+			if !m.networks[ni].Connected {
+				continue
+			}
+			ap := m.networks[ni].BestAP()
+			if ap.Signal > bestSignal {
+				bestSignal, bestIdx, bestBSSID = ap.Signal, ni, ap.BSSID
+			}
+		}
+		if bestIdx >= 0 {
+			for i := range out {
+				if out[i].NetIdx == bestIdx && out[i].AP.BSSID == bestBSSID {
+					out[i].Connected = true
+					break
+				}
+			}
+		}
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].AP.Signal != out[j].AP.Signal {
+			return out[i].AP.Signal > out[j].AP.Signal
+		}
+		if !strings.EqualFold(out[i].SSID, out[j].SSID) {
+			return strings.ToLower(out[i].SSID) < strings.ToLower(out[j].SSID)
+		}
+		return out[i].AP.Channel < out[j].AP.Channel
+	})
+	return out
+}
+
+func (m *model) moveCursor(d int) {
+	c := m.cur()
+	n := *c + d
+	if n < 0 {
+		n = 0
+	}
+	if last := m.tabLen() - 1; n > last {
+		n = last
+	}
+	if n < 0 {
+		n = 0
+	}
+	*c = n
+}
+
+func (m *model) setCursor(n int) {
+	c := m.cur()
+	if n < 0 {
+		n = 0
+	}
+	if last := m.tabLen() - 1; n > last {
+		n = last
+	}
+	if n < 0 {
+		n = 0
+	}
+	*c = n
+}
+
+// ---------- styles ----------
+
+var (
+	colAccent = lipgloss.Color("39")
+	colGreen  = lipgloss.Color("42")
+	colYellow = lipgloss.Color("214")
+	colRed    = lipgloss.Color("203")
+	colMuted  = lipgloss.Color("244")
+	colText   = lipgloss.Color("252")
+	colSelBg  = lipgloss.Color("61")
+	colBorder = lipgloss.Color("239")
+
+	titleStyle       = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
+	badgeStyle       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(colAccent).Padding(0, 1)
+	sectionStyle     = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
+	mutedStyle       = lipgloss.NewStyle().Foreground(colMuted)
+	headStyle        = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
+	boldStyle        = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255"))
+	textStyle        = lipgloss.NewStyle().Foreground(colText)
+	nameStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("255"))
+	greenBold        = lipgloss.NewStyle().Bold(true).Foreground(colGreen)
+	redBold          = lipgloss.NewStyle().Bold(true).Foreground(colRed)
+	okTagStyle       = lipgloss.NewStyle().Bold(true).Foreground(colGreen)
+	selStyle         = lipgloss.NewStyle().Bold(true).Background(colSelBg).Foreground(lipgloss.Color("231"))
+	boxStyle         = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colBorder).Padding(0, 1)
+	errBoxStyle      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colRed).Foreground(colRed).Padding(0, 1)
+	tabActiveStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(colAccent).Padding(0, 1)
+	tabInactiveStyle = lipgloss.NewStyle().Foreground(colMuted).Padding(0, 1)
+)
+
+func signalStyle(pct int) lipgloss.Style {
+	c := colRed
+	switch {
+	case pct >= 75:
+		c = colGreen
+	case pct >= 50:
+		c = colYellow
+	}
+	return lipgloss.NewStyle().Bold(true).Foreground(c)
+}
+
+func auditRatingStyle(rating string) lipgloss.Style {
+	c := colYellow
+	switch rating {
+	case "STRONG", "GOOD":
+		c = colGreen
+	case "WEAK", "AT RISK":
+		c = colRed
+	}
+	return lipgloss.NewStyle().Bold(true).Foreground(c)
+}
+
+func findingTag(level string) string {
+	switch level {
+	case "OK":
+		return greenBold.Render("[OK]  ")
+	case "WARN":
+		return redBold.Render("[WARN]")
+	default:
+		return mutedStyle.Render("[INFO]")
+	}
+}
+
+// ---------- layout ----------
+
+const (
+	wSignal   = 15 // 10 bar cells + space + "100%"
+	wBand     = 13
+	wTag      = 9 // "CONNECTED"
+	wSecurity = 16
+	wBSSID    = 17
+	wClients  = 7
+	wCipher   = 10
+	wPass     = 24
+)
+
+type layout struct {
+	ssid                                 int
+	showSecurity, showBSSID, showClients bool
+}
+
+// layoutFor picks the network-table columns that fit in the terminal width.
+func layoutFor(width int) layout {
+	l := layout{ssid: 26}
+	if width >= 89 {
+		l.showSecurity = true
+	}
+	if width >= 108 && l.showSecurity {
+		l.showBSSID = true
+	}
+	if width >= 117 && l.showBSSID {
+		l.showClients = true
+	}
+	if width < 71 {
+		l.ssid = max(width-45, 10)
+	}
+	return l
+}
+
+func (l layout) rowWidth() int {
+	w := 1 + 1 + l.ssid + 2 + wSignal + 2 + wBand
+	if l.showSecurity {
+		w += 2 + wSecurity
+	}
+	if l.showBSSID {
+		w += 2 + wBSSID
+	}
+	if l.showClients {
+		w += 2 + wClients
+	}
+	w += 2 + wTag
+	return w
+}
+
+type savedLayout struct {
+	ssid       int
+	showCipher bool
+}
+
+func savedLayoutFor(width int) savedLayout {
+	l := savedLayout{ssid: 28, showCipher: width >= 86}
+	used := 1 + 1 + l.ssid + 2 + wSecurity + 2 + wPass
+	if l.showCipher {
+		used += 2 + wCipher
+	}
+	if width < used {
+		l.ssid = max(l.ssid-(used-width), 12)
+	}
+	return l
+}
+
+func (l savedLayout) rowWidth() int {
+	w := 1 + 1 + l.ssid + 2 + wSecurity + 2 + wPass
+	if l.showCipher {
+		w += 2 + wCipher
+	}
+	return w
+}
+
+// ---------- view ----------
+
+func (m model) View() string {
+	if m.splash {
+		return m.splashView()
+	}
+	width := m.width
+	if width <= 0 {
+		width = 110
+	}
+
+	var b strings.Builder
+	b.WriteString(" " + titleStyle.Render("free_wifi_prototype") + "  " + badgeStyle.Render("PROTOTYPE") + "\n")
+	b.WriteString(" " + m.tabBar() + "\n")
+	b.WriteString(" " + m.connectionLine() + "\n\n")
+
+	switch m.tab {
+	case tabSaved:
+		m.savedView(&b, width)
+	case tabAudit:
+		m.auditView(&b, width)
+	case tabSurround:
+		m.surroundView(&b, width)
+	default:
+		m.networksView(&b, width)
+	}
+
+	b.WriteString("\n " + m.helpLine() + "\n")
+	return b.String()
+}
+
+func (m model) tabBar() string {
+	net := fmt.Sprintf("[1] Networks (%d)", len(m.networks))
+	sav := fmt.Sprintf("[2] Saved Wi-Fi (%d)", len(m.profiles))
+	aud := "[3] Audit"
+	sur := fmt.Sprintf("[4] Surrounding (%d)", len(m.surroundingEntries()))
+	if m.tab == tabNetworks {
+		return tabActiveStyle.Render(net) + tabInactiveStyle.Render(sav) + tabInactiveStyle.Render(aud) + tabInactiveStyle.Render(sur)
+	}
+	if m.tab == tabSaved {
+		return tabInactiveStyle.Render(net) + tabActiveStyle.Render(sav) + tabInactiveStyle.Render(aud) + tabInactiveStyle.Render(sur)
+	}
+	if m.tab == tabAudit {
+		return tabInactiveStyle.Render(net) + tabInactiveStyle.Render(sav) + tabActiveStyle.Render(aud) + tabInactiveStyle.Render(sur)
+	}
+	return tabInactiveStyle.Render(net) + tabInactiveStyle.Render(sav) + tabInactiveStyle.Render(aud) + tabActiveStyle.Render(sur)
+}
+
+func (m model) connectionLine() string {
+	i := m.iface
+	if !i.Connected {
+		return mutedStyle.Render("○ Not connected to a Wi-Fi network")
+	}
+
+	line := greenBold.Render("● Connected to "+i.SSID) + "  " + boldStyle.Render(fmt.Sprintf("%d%%", i.Signal))
+	if i.Rssi != 0 {
+		line += " " + mutedStyle.Render(fmt.Sprintf("(%d dBm)", i.Rssi))
+	}
+
+	var meta []string
+	if i.Band != "" {
+		meta = append(meta, i.Band)
+	}
+	if i.Channel > 0 {
+		meta = append(meta, fmt.Sprintf("ch %d", i.Channel))
+	}
+	if i.Security != "" {
+		meta = append(meta, i.Security)
+	}
+	if i.Radio != "" {
+		meta = append(meta, i.Radio)
+	}
+	if len(meta) > 0 {
+		line += "  " + mutedStyle.Render("· "+strings.Join(meta, " · "))
+	}
+	return line
+}
+
+func (m model) scanState() string {
+	if m.scanning {
+		return "  " + lipgloss.NewStyle().Bold(true).Foreground(colYellow).Render("↻ scanning…")
+	}
+	if !m.lastScan.IsZero() {
+		return "  " + mutedStyle.Render("· last scan "+m.lastScan.Format("15:04:05"))
+	}
+	return ""
+}
+
+// ----- Networks tab -----
+
+func (m model) networksView(b *strings.Builder, width int) {
+	l := layoutFor(width)
+
+	if m.err != nil {
+		b.WriteString(" " + errBoxStyle.Render("Scan failed: "+truncate(m.err.Error(), max(width-8, 30))) + "\n")
+		b.WriteString(" " + mutedStyle.Render("Check that Wi-Fi is on, then press r to scan again.") + "\n")
+		return
+	}
+
+	connected := 0
+	for _, n := range m.networks {
+		if n.Connected {
+			connected++
+		}
+	}
+	left := fmt.Sprintf("%d network(s) visible", len(m.networks))
+	if connected > 0 {
+		left += fmt.Sprintf(" · %d connected", connected)
+	}
+	b.WriteString(" " + mutedStyle.Render(left) + m.scanState() + "\n\n")
+
+	sepW := l.rowWidth()
+	if sepW > width-2 {
+		sepW = width - 2
+	}
+	if sepW < 20 {
+		sepW = 20
+	}
+	b.WriteString(" " + m.headerRow(l) + "\n")
+	b.WriteString(" " + mutedStyle.Render(strings.Repeat("─", sepW)) + "\n")
+
+	if len(m.networks) == 0 {
+		b.WriteString("\n " + mutedStyle.Render("No Wi-Fi networks visible. Press r to scan again.") + "\n")
+		return
+	}
+
+	maxRows := max(m.height-19, 2)
+	if maxRows > len(m.networks) {
+		maxRows = len(m.networks)
+	}
+	start := 0
+	if m.cursor >= maxRows {
+		start = m.cursor - maxRows + 1
+	}
+	end := start + maxRows
+	if end > len(m.networks) {
+		end = len(m.networks)
+	}
+	for i := start; i < end; i++ {
+		b.WriteString(" " + m.renderRow(l, m.networks[i], i == m.cursor) + "\n")
+	}
+	if start > 0 || end < len(m.networks) {
+		b.WriteString(" " + mutedStyle.Render(fmt.Sprintf("showing %d–%d of %d", start+1, end, len(m.networks))) + "\n")
+	}
+	b.WriteString("\n " + m.netDetailBox() + "\n")
+}
+
+func (m model) headerRow(l layout) string {
+	var b strings.Builder
+	b.WriteString(pad("", 1) + " " + pad("SSID", l.ssid) + "  " + pad("SIGNAL", wSignal) + "  " + pad("BAND · CH", wBand))
+	if l.showSecurity {
+		b.WriteString("  " + pad("SECURITY", wSecurity))
+	}
+	if l.showBSSID {
+		b.WriteString("  " + pad("BSSID", wBSSID))
+	}
+	if l.showClients {
+		b.WriteString("  " + pad("CLIENTS", wClients))
+	}
+	b.WriteString("  " + pad("STATUS", wTag))
+	return headStyle.Render(b.String())
+}
+
+func (m model) renderRow(l layout, n Network, selected bool) string {
+	ap := n.BestAP()
+
+	name := n.SSID
+	if name == "" {
+		name = "(hidden)"
+	}
+
+	sigText := signalBar(ap.Signal) + fmt.Sprintf(" %3d%%", clamp(ap.Signal, 0, 100))
+	tagText := ""
+	if n.Connected {
+		tagText = "CONNECTED"
+	}
+
+	var b strings.Builder
+	if selected {
+		b.WriteString("› " + pad(name, l.ssid) + "  " + pad(sigText, wSignal) + "  " + pad(bandLabel(ap), wBand))
+		if l.showSecurity {
+			b.WriteString("  " + pad(securityLabel(n), wSecurity))
+		}
+		if l.showBSSID {
+			b.WriteString("  " + pad(ap.BSSID, wBSSID))
+		}
+		if l.showClients {
+			b.WriteString("  " + pad(stationsLabel(ap), wClients))
+		}
+		b.WriteString("  " + pad(tagText, wTag))
+		plain := b.String()
+		if w := lipgloss.Width(plain); w < l.rowWidth() {
+			plain += strings.Repeat(" ", l.rowWidth()-w)
+		}
+		return selStyle.Render(plain)
+	}
+
+	sig := signalStyle(ap.Signal)
+	b.WriteString("  " + nameStyle.Render(pad(name, l.ssid)) + "  ")
+	b.WriteString(sig.Render(pad(sigText, wSignal)) + "  ")
+	b.WriteString(mutedStyle.Render(pad(bandLabel(ap), wBand)))
+	if l.showSecurity {
+		b.WriteString("  " + textStyle.Render(pad(securityLabel(n), wSecurity)))
+	}
+	if l.showBSSID {
+		b.WriteString("  " + mutedStyle.Render(pad(ap.BSSID, wBSSID)))
+	}
+	if l.showClients {
+		b.WriteString("  " + textStyle.Render(pad(stationsLabel(ap), wClients)))
+	}
+	b.WriteString("  " + okTagStyle.Render(pad(tagText, wTag)))
+	return b.String()
+}
+
+func (m model) netDetailBox() string {
+	if len(m.networks) == 0 || m.cursor < 0 || m.cursor >= len(m.networks) {
+		return ""
+	}
+	n := m.networks[m.cursor]
+	ap := n.BestAP()
+
+	contentW := m.boxWidth()
+
+	name := n.SSID
+	if name == "" {
+		name = "(hidden network)"
+	}
+	sec := n.Security
+	if sec == "" {
+		sec = "Unknown security"
+	}
+	if n.Encryption != "" {
+		sec += " / " + n.Encryption
+	}
+	status := ""
+	if n.Connected {
+		status = "   ● CONNECTED"
+	}
+	head := boldStyle.Render(truncate(name+"   "+sec+status, contentW))
+
+	metaText := "Best AP " + ap.BSSID
+	if ap.Radio != "" {
+		metaText += " · " + ap.Radio
+	}
+	if bc := bandLabel(ap); bc != "" && bc != "—" {
+		metaText += " · " + bc
+	}
+	sig := signalStyle(ap.Signal).Render("Signal " + signalBar(ap.Signal) + fmt.Sprintf(" %d%%", clamp(ap.Signal, 0, 100)))
+	line2 := sig + mutedStyle.Render("  ·  "+truncate(metaText, max(contentW-27, 8)))
+
+	passLine := m.passwordLine(n.SSID, contentW)
+	clientLine := clientLine(ap)
+
+	// Devices on this PC's local network: only for the connected network.
+	var devLine string
+	if n.Connected {
+		devLine = m.localDevicesLine(contentW)
+	} else {
+		devLine = mutedStyle.Render("Local devices  only for the network this PC is connected to")
+	}
+
+	line3Text := fmt.Sprintf("Access points seen: %d", len(n.APs))
+	if n.SSID == "" {
+		line3Text += "   ·   hidden SSID (name not broadcast)"
+	}
+	line3 := mutedStyle.Render(truncate(line3Text, contentW))
+
+	body := lipgloss.JoinVertical(lipgloss.Left, head, line2, passLine, clientLine, devLine, line3)
+	return boxStyle.Render(body)
+}
+
+// passwordLine builds the password line for a network name. Only profiles
+// saved on this PC can provide a key.
+func (m model) passwordLine(ssid string, contentW int) string {
+	if ssid == "" {
+		return mutedStyle.Render("Password  not available (hidden network name)")
+	}
+	prof := m.savedProfileFor(ssid)
+	switch {
+	case prof == nil:
+		return mutedStyle.Render("Password  not saved on this PC")
+	case !prof.HasPassword:
+		return mutedStyle.Render("Password  not stored (open network)")
+	case m.showNetPass:
+		return mutedStyle.Render("Password  ") + greenBold.Render(truncate(prof.Password, max(contentW-10, 8)))
+	default:
+		return mutedStyle.Render("Password  " + strings.Repeat("•", 8) + "   press p to reveal")
+	}
+}
+
+// clientLine builds the connected-clients line from the access point's BSS
+// load data.
+func clientLine(ap AccessPoint) string {
+	if ap.HasStations {
+		return mutedStyle.Render("Connected clients  ") + boldStyle.Render(strconv.Itoa(ap.Stations)) + mutedStyle.Render(" client(s) reported by the access point")
+	}
+	return mutedStyle.Render("Connected clients  not reported by this access point")
+}
+
+// ----- Surrounding tab -----
+
+func (m model) surroundView(b *strings.Builder, width int) {
+	l := layoutFor(width)
+
+	if m.err != nil {
+		b.WriteString(" " + errBoxStyle.Render("Scan failed: "+truncate(m.err.Error(), max(width-8, 30))) + "\n")
+		b.WriteString(" " + mutedStyle.Render("Check that Wi-Fi is on, then press r to scan again.") + "\n")
+		return
+	}
+
+	entries := m.surroundingEntries()
+	savedRows, riskyNets := 0, 0
+	for _, e := range entries {
+		if e.Saved {
+			savedRows++
+		}
+	}
+	for _, n := range m.networks {
+		s := strings.ToLower(n.Security)
+		if s == "" || strings.Contains(s, "open") || strings.Contains(s, "wep") {
+			riskyNets++
+		}
+	}
+	summary := fmt.Sprintf("%d access point(s) from %d network(s) · %d row(s) saved on this PC · %d open or WEP network(s)", len(entries), len(m.networks), savedRows, riskyNets)
+	b.WriteString(" " + mutedStyle.Render(summary) + m.scanState() + "\n")
+	if m.statusMsg != "" && (m.connecting || time.Since(m.statusMsgAt) < 20*time.Second) {
+		b.WriteString(" " + boldStyle.Render(truncate(m.statusMsg, max(width-4, 30))) + "\n")
+	}
+	b.WriteString("\n")
+
+	sepW := l.rowWidth()
+	if sepW > width-2 {
+		sepW = width - 2
+	}
+	if sepW < 20 {
+		sepW = 20
+	}
+	b.WriteString(" " + m.surroundHeader(l) + "\n")
+	b.WriteString(" " + mutedStyle.Render(strings.Repeat("─", sepW)) + "\n")
+
+	if len(entries) == 0 {
+		b.WriteString("\n " + mutedStyle.Render("No surrounding Wi-Fi access points visible. Press r to scan again.") + "\n")
+		return
+	}
+
+	cur := clamp(m.surroundCur, 0, len(entries)-1)
+	maxRows := max(m.height-19, 2)
+	if maxRows > len(entries) {
+		maxRows = len(entries)
+	}
+	start := 0
+	if cur >= maxRows {
+		start = cur - maxRows + 1
+	}
+	end := start + maxRows
+	if end > len(entries) {
+		end = len(entries)
+	}
+	for i := start; i < end; i++ {
+		b.WriteString(" " + m.surroundRow(l, entries[i], i == cur) + "\n")
+	}
+	if start > 0 || end < len(entries) {
+		b.WriteString(" " + mutedStyle.Render(fmt.Sprintf("showing %d–%d of %d", start+1, end, len(entries))) + "\n")
+	}
+	if m.promptActive {
+		b.WriteString("\n " + m.promptBox() + "\n")
+	} else {
+		b.WriteString("\n " + m.surroundDetailBox(entries, cur) + "\n")
+	}
+}
+
+func (m model) surroundHeader(l layout) string {
+	var b strings.Builder
+	b.WriteString(pad("", 1) + " " + pad("SSID", l.ssid) + "  " + pad("SIGNAL", wSignal) + "  " + pad("BAND · CH", wBand))
+	if l.showSecurity {
+		b.WriteString("  " + pad("SECURITY", wSecurity))
+	}
+	if l.showBSSID {
+		b.WriteString("  " + pad("BSSID", wBSSID))
+	}
+	if l.showClients {
+		b.WriteString("  " + pad("CLIENTS", wClients))
+	}
+	b.WriteString("  " + pad("STATUS", wTag))
+	return headStyle.Render(b.String())
+}
+
+func (m model) surroundRow(l layout, e apEntry, selected bool) string {
+	name := e.SSID
+	if name == "" {
+		name = "(hidden)"
+	}
+	sec := e.Security
+	if sec == "" {
+		sec = "—"
+	}
+	sigText := signalBar(e.AP.Signal) + fmt.Sprintf(" %3d%%", clamp(e.AP.Signal, 0, 100))
+	tagText := ""
+	switch {
+	case e.Connected:
+		tagText = "CONNECTED"
+	case e.Saved:
+		tagText = "SAVED"
+	}
+
+	var b strings.Builder
+	if selected {
+		b.WriteString("› " + pad(name, l.ssid) + "  " + pad(sigText, wSignal) + "  " + pad(bandLabel(e.AP), wBand))
+		if l.showSecurity {
+			b.WriteString("  " + pad(sec, wSecurity))
+		}
+		if l.showBSSID {
+			b.WriteString("  " + pad(e.AP.BSSID, wBSSID))
+		}
+		if l.showClients {
+			b.WriteString("  " + pad(stationsLabel(e.AP), wClients))
+		}
+		b.WriteString("  " + pad(tagText, wTag))
+		plain := b.String()
+		if w := lipgloss.Width(plain); w < l.rowWidth() {
+			plain += strings.Repeat(" ", l.rowWidth()-w)
+		}
+		return selStyle.Render(plain)
+	}
+
+	sig := signalStyle(e.AP.Signal)
+	b.WriteString("  " + nameStyle.Render(pad(name, l.ssid)) + "  ")
+	b.WriteString(sig.Render(pad(sigText, wSignal)) + "  ")
+	b.WriteString(mutedStyle.Render(pad(bandLabel(e.AP), wBand)))
+	if l.showSecurity {
+		b.WriteString("  " + textStyle.Render(pad(sec, wSecurity)))
+	}
+	if l.showBSSID {
+		b.WriteString("  " + mutedStyle.Render(pad(e.AP.BSSID, wBSSID)))
+	}
+	if l.showClients {
+		b.WriteString("  " + textStyle.Render(pad(stationsLabel(e.AP), wClients)))
+	}
+	tagStyle := okTagStyle
+	if tagText == "SAVED" {
+		tagStyle = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
+	}
+	b.WriteString("  " + tagStyle.Render(pad(tagText, wTag)))
+	return b.String()
+}
+
+func (m model) surroundDetailBox(entries []apEntry, cur int) string {
+	if len(entries) == 0 || cur < 0 || cur >= len(entries) {
+		return ""
+	}
+	e := entries[cur]
+	ap := e.AP
+	contentW := m.boxWidth()
+
+	name := e.SSID
+	if name == "" {
+		name = "(hidden network)"
+	}
+	sec := e.Security
+	if sec == "" {
+		sec = "Unknown security"
+	}
+	if e.Encryption != "" {
+		sec += " / " + e.Encryption
+	}
+	status := ""
+	if e.Connected {
+		status = "   ● CONNECTED"
+	}
+	head := boldStyle.Render(truncate(name+"   "+sec+status, contentW))
+
+	metaText := "AP " + ap.BSSID
+	if ap.Radio != "" {
+		metaText += " · " + ap.Radio
+	}
+	if bc := bandLabel(ap); bc != "" && bc != "—" {
+		metaText += " · " + bc
+	}
+	sig := signalStyle(ap.Signal).Render("Signal " + signalBar(ap.Signal) + fmt.Sprintf(" %d%%", clamp(ap.Signal, 0, 100)))
+	line2 := sig + mutedStyle.Render("  ·  "+truncate(metaText, max(contentW-27, 8)))
+
+	passLine := m.passwordLine(e.SSID, contentW)
+	clients := clientLine(ap)
+
+	var devLine string
+	if e.Connected {
+		devLine = m.localDevicesLine(contentW)
+	} else {
+		devLine = mutedStyle.Render("Local devices  only for the network this PC is connected to")
+	}
+
+	infoText := fmt.Sprintf("Access points with this name: %d", len(m.networks[e.NetIdx].APs))
+	if e.Saved {
+		infoText += "   ·   saved on this PC"
+	}
+	if e.SSID == "" {
+		infoText += "   ·   hidden SSID"
+	}
+	infoLine := mutedStyle.Render(truncate(infoText, contentW))
+
+	body := lipgloss.JoinVertical(lipgloss.Left, head, line2, passLine, clients, devLine, infoLine)
+	return boxStyle.Render(body)
+}
+
+// localDevicesLine summarizes the devices seen on this PC's network segment.
+func (m model) localDevicesLine(contentW int) string {
+	if m.sweeping {
+		return lipgloss.NewStyle().Bold(true).Foreground(colYellow).Render("↻ sweeping your subnet for devices…")
+	}
+	a := m.audit
+	if a == nil || a.LAN.LocalIP == "" {
+		return mutedStyle.Render("Local devices  not available yet · press s to sweep")
+	}
+	if len(a.LAN.Devices) == 0 {
+		return mutedStyle.Render("Local devices  none seen yet · press s to sweep your subnet")
+	}
+	var parts []string
+	for i, d := range a.LAN.Devices {
+		if i >= 4 {
+			parts = append(parts, fmt.Sprintf("+%d more", len(a.LAN.Devices)-4))
+			break
+		}
+		parts = append(parts, d.IP+" "+d.Kind)
+	}
+	summary := fmt.Sprintf("%d seen: %s  ·  s sweep", len(a.LAN.Devices), strings.Join(parts, " · "))
+	return mutedStyle.Render("Local devices  ") + textStyle.Render(truncate(summary, max(contentW-15, 20)))
+}
+
+// ----- Saved Wi-Fi tab -----
+
+func (m model) savedView(b *strings.Builder, width int) {
+	if m.profErr != nil {
+		b.WriteString(" " + errBoxStyle.Render("Saved Wi-Fi scan failed: "+truncate(m.profErr.Error(), max(width-8, 30))) + "\n")
+		b.WriteString(" " + mutedStyle.Render("Press r to scan again.") + "\n")
+		return
+	}
+
+	line := mutedStyle.Render(fmt.Sprintf("%d saved profile(s) on this PC", len(m.profiles)))
+	if m.showPass {
+		line += "  " + lipgloss.NewStyle().Bold(true).Foreground(colYellow).Render("· PASSWORDS SHOWN")
+	} else {
+		line += "  " + mutedStyle.Render("· passwords hidden")
+	}
+	b.WriteString(" " + line + m.scanState() + "\n\n")
+
+	sl := savedLayoutFor(width)
+	sepW := sl.rowWidth()
+	if sepW > width-2 {
+		sepW = width - 2
+	}
+	if sepW < 20 {
+		sepW = 20
+	}
+	b.WriteString(" " + savedHeader(sl) + "\n")
+	b.WriteString(" " + mutedStyle.Render(strings.Repeat("─", sepW)) + "\n")
+
+	if len(m.profiles) == 0 {
+		b.WriteString("\n " + mutedStyle.Render("No saved Wi-Fi profiles found on this PC. Press r to scan again.") + "\n")
+		return
+	}
+
+	maxRows := max(m.height-16, 3)
+	if maxRows > len(m.profiles) {
+		maxRows = len(m.profiles)
+	}
+	start := 0
+	if m.savedCur >= maxRows {
+		start = m.savedCur - maxRows + 1
+	}
+	end := start + maxRows
+	if end > len(m.profiles) {
+		end = len(m.profiles)
+	}
+	for i := start; i < end; i++ {
+		b.WriteString(" " + m.savedRow(sl, m.profiles[i], i == m.savedCur) + "\n")
+	}
+	if start > 0 || end < len(m.profiles) {
+		b.WriteString(" " + mutedStyle.Render(fmt.Sprintf("showing %d–%d of %d", start+1, end, len(m.profiles))) + "\n")
+	}
+	b.WriteString("\n " + m.savedDetailBox() + "\n")
+}
+
+func savedHeader(l savedLayout) string {
+	var b strings.Builder
+	b.WriteString(pad("", 1) + " " + pad("SSID", l.ssid) + "  " + pad("SECURITY", wSecurity))
+	if l.showCipher {
+		b.WriteString("  " + pad("CIPHER", wCipher))
+	}
+	b.WriteString("  " + pad("PASSWORD", wPass))
+	return headStyle.Render(b.String())
+}
+
+func (m model) savedRow(l savedLayout, p WiFiProfile, selected bool) string {
+	sec := p.Security
+	if sec == "" {
+		sec = "—"
+	}
+	cipher := p.Cipher
+	if cipher == "" {
+		cipher = "—"
+	}
+	pass := "—"
+	if p.HasPassword {
+		if m.showPass {
+			pass = p.Password
+		} else {
+			pass = strings.Repeat("•", 8)
+		}
+	}
+
+	if selected {
+		var b strings.Builder
+		b.WriteString("› " + pad(p.Name, l.ssid) + "  " + pad(sec, wSecurity))
+		if l.showCipher {
+			b.WriteString("  " + pad(cipher, wCipher))
+		}
+		b.WriteString("  " + pad(pass, wPass))
+		plain := b.String()
+		if w := lipgloss.Width(plain); w < l.rowWidth() {
+			plain += strings.Repeat(" ", l.rowWidth()-w)
+		}
+		return selStyle.Render(plain)
+	}
+
+	var b strings.Builder
+	b.WriteString("  " + nameStyle.Render(pad(p.Name, l.ssid)) + "  " + textStyle.Render(pad(sec, wSecurity)))
+	if l.showCipher {
+		b.WriteString("  " + mutedStyle.Render(pad(cipher, wCipher)))
+	}
+	if p.HasPassword && m.showPass {
+		b.WriteString("  " + greenBold.Render(pad(pass, wPass)))
+	} else {
+		b.WriteString("  " + mutedStyle.Render(pad(pass, wPass)))
+	}
+	return b.String()
+}
+
+func (m model) savedDetailBox() string {
+	if len(m.profiles) == 0 || m.savedCur < 0 || m.savedCur >= len(m.profiles) {
+		return ""
+	}
+	p := m.profiles[m.savedCur]
+	contentW := m.boxWidth()
+
+	headText := p.Name
+	if p.Security != "" {
+		headText += "   " + p.Security
+	}
+	if p.Cipher != "" {
+		headText += " / " + p.Cipher
+	}
+	head := boldStyle.Render(truncate(headText, contentW))
+
+	var line2 string
+	switch {
+	case !p.HasPassword:
+		line2 = mutedStyle.Render("Password: not stored (open network or key not saved)")
+	case m.showPass:
+		line2 = mutedStyle.Render("Password  ") + greenBold.Render(truncate(p.Password, max(contentW-10, 8)))
+	default:
+		line2 = mutedStyle.Render("Password  " + strings.Repeat("•", 8) + "   press p to reveal")
+	}
+	line3 := mutedStyle.Render(truncate("Saved Wi-Fi profile on this computer (read with netsh key=clear)", contentW))
+	return boxStyle.Render(lipgloss.JoinVertical(lipgloss.Left, head, line2, line3))
+}
+
+// ----- Audit tab -----
+
+func (m model) auditView(b *strings.Builder, width int) {
+	lines := m.auditLines(width)
+	visible := m.height - 6
+	if visible < 5 {
+		visible = 5
+	}
+	maxScroll := max(len(lines)-visible, 0)
+	scroll := m.auditScroll
+	if scroll > maxScroll {
+		scroll = maxScroll
+	}
+	end := min(scroll+visible, len(lines))
+	for _, ln := range lines[scroll:end] {
+		b.WriteString(" " + ln + "\n")
+	}
+	if len(lines) > visible {
+		b.WriteString(" " + mutedStyle.Render(fmt.Sprintf("lines %d–%d of %d · ↑/↓ to scroll", scroll+1, end, len(lines))) + "\n")
+	}
+}
+
+func (m model) auditLines(width int) []string {
+	var lines []string
+	appendBox := func(boxLines ...string) {
+		box := boxStyle.Render(lipgloss.JoinVertical(lipgloss.Left, boxLines...))
+		lines = append(lines, strings.Split(box, "\n")...)
+	}
+
+	if m.err != nil {
+		lines = append(lines, errBoxStyle.Render("Scan failed: "+truncate(m.err.Error(), max(width-8, 30))))
+		lines = append(lines, mutedStyle.Render("Check that Wi-Fi is on, then press r to scan again."))
+		return lines
+	}
+
+	a := m.audit
+	if a == nil || !a.Iface.Connected {
+		lines = append(lines, mutedStyle.Render("○ Not connected to a Wi-Fi network. Join your Wi-Fi, then the audit can check it."))
+		if a != nil {
+			n := a.Nearby
+			lines = append(lines, "")
+			appendBox(
+				sectionStyle.Render("NEARBY NETWORKS"),
+				textStyle.Render(fmt.Sprintf("Visible %d   ·   Open %d   ·   WEP %d   ·   WPA %d   ·   WPA2 %d   ·   WPA3 %d", n.Total, n.Open, n.WEP, n.WPA, n.WPA2, n.WPA3)),
+			)
+		}
+		return lines
+	}
+
+	contentW := m.boxWidth()
+
+	// Overall rating line.
+	lines = append(lines,
+		boldStyle.Render("Your Wi-Fi audit")+"   "+mutedStyle.Render("Overall:")+" "+auditRatingStyle(a.Rating).Render(a.Rating)+m.scanState(),
+	)
+	if m.statusMsg != "" && (m.connecting || time.Since(m.statusMsgAt) < 20*time.Second) {
+		lines = append(lines, boldStyle.Render(truncate(m.statusMsg, contentW)))
+	}
+
+	// Connection and encryption box.
+	sec := a.Security
+	if sec == "" {
+		sec = "Unknown security"
+	}
+	if a.Cipher != "" {
+		sec += " / " + a.Cipher
+	}
+	connBox := []string{
+		sectionStyle.Render("CONNECTION & ENCRYPTION"),
+		boldStyle.Render(truncate(a.Iface.SSID+"   "+sec, contentW)),
+	}
+	sigText := "Signal  " + signalBar(a.Iface.Signal) + fmt.Sprintf(" %d%%", clamp(a.Iface.Signal, 0, 100))
+	if a.Iface.Rssi != 0 {
+		sigText += fmt.Sprintf("  (%d dBm)", a.Iface.Rssi)
+	}
+	var meta []string
+	if a.Iface.Band != "" {
+		meta = append(meta, a.Iface.Band)
+	}
+	if a.Iface.Channel > 0 {
+		meta = append(meta, fmt.Sprintf("ch %d", a.Iface.Channel))
+	}
+	if a.Iface.Radio != "" {
+		meta = append(meta, a.Iface.Radio)
+	}
+	sigLine := signalStyle(a.Iface.Signal).Render(sigText)
+	if len(meta) > 0 {
+		sigLine += mutedStyle.Render("  ·  " + truncate(strings.Join(meta, " · "), max(contentW-30, 10)))
+	}
+	connBox = append(connBox, sigLine)
+	if a.APClientsOK {
+		connBox = append(connBox, mutedStyle.Render(fmt.Sprintf("Your access point reports %d connected client(s)", a.APClients)))
+	}
+	appendBox(connBox...)
+
+	// Password strength box.
+	pwBox := []string{sectionStyle.Render("PASSWORD STRENGTH  ·  saved profile on this PC")}
+	switch {
+	case a.PW != nil:
+		pw := a.PW
+		head := auditRatingStyle(pw.Rating).Render(strings.ToUpper(pw.Rating)) +
+			"  " + boldStyle.Render(fmt.Sprintf("%d characters", pw.Length)) +
+			mutedStyle.Render(fmt.Sprintf("  ·  about %.0f bits  ·  password stays hidden", pw.Bits))
+		noteText := "Good length and character mix."
+		if len(pw.Notes) > 0 {
+			noteText = strings.Join(pw.Notes, " ")
+		}
+		bar := signalStyle(pw.Score).Render(signalBar(pw.Score)) + mutedStyle.Render(fmt.Sprintf(" %d/100", pw.Score))
+		pwBox = append(pwBox, head, bar+"   "+mutedStyle.Render(truncate(noteText, max(contentW-20, 20))))
+	case a.ProfileOK && !a.HasPassword:
+		pwBox = append(pwBox, mutedStyle.Render("No password is stored for this profile (open network)."))
+	default:
+		pwBox = append(pwBox, mutedStyle.Render("No saved profile matches this network, so the password was not checked."))
+	}
+	appendBox(pwBox...)
+
+	// Nearby networks box.
+	n := a.Nearby
+	nearBox := []string{
+		sectionStyle.Render("NEARBY NETWORKS"),
+		textStyle.Render(fmt.Sprintf("Visible %d   ·   Open %d   ·   WEP %d   ·   WPA %d   ·   WPA2 %d   ·   WPA3 %d", n.Total, n.Open, n.WEP, n.WPA, n.WPA2, n.WPA3)),
+	}
+	if len(n.Risky) > 0 {
+		nearBox = append(nearBox, mutedStyle.Render("Risky nearby (not yours): ")+textStyle.Render(truncate(strings.Join(n.Risky, " · "), max(contentW-27, 10))))
+	} else {
+		nearBox = append(nearBox, mutedStyle.Render("No open or WEP networks visible nearby."))
+	}
+	appendBox(nearBox...)
+
+	// Channel picker box.
+	if len(a.Channels) > 0 {
+		chBox := []string{sectionStyle.Render("CHANNEL PICKER  ·  least busy channel for your router")}
+		for _, adv := range a.Channels {
+			row := boldStyle.Render(pad(adv.Band, 7)) + mutedStyle.Render(" suggested ") + greenBold.Render(fmt.Sprintf("ch %d", adv.Suggested))
+			if len(adv.Alternates) > 0 {
+				alts := make([]string, 0, len(adv.Alternates))
+				for _, c := range adv.Alternates {
+					alts = append(alts, strconv.Itoa(c))
+				}
+				row += mutedStyle.Render("  ·  also OK: ") + textStyle.Render(strings.Join(alts, ", "))
+			}
+			chBox = append(chBox, row)
+			if adv.HasNearby {
+				chBox = append(chBox, mutedStyle.Render("   nearby: ")+textStyle.Render(truncate(channelUseText(adv.Used), max(contentW-13, 16))))
+			} else {
+				chBox = append(chBox, mutedStyle.Render("   no other access points seen on this band"))
+			}
+		}
+		chBox = append(chBox, mutedStyle.Render(truncate("Own access points left out. 2.4 GHz: use 1, 6 or 11. Set in router page (o).", max(contentW-2, 20))))
+		appendBox(chBox...)
+	}
+
+	// Local devices box.
+	devBox := []string{sectionStyle.Render(fmt.Sprintf("DEVICES ON YOUR LOCAL NETWORK  ·  this PC %s/%d", a.LAN.LocalIP, maskPrefix(a.LAN.Mask)))}
+	if a.LAN.Gateway != "" {
+		devBox = append(devBox, mutedStyle.Render("Gateway: ")+textStyle.Render(a.LAN.Gateway)+mutedStyle.Render("  ·  router admin: ")+textStyle.Render("https://"+a.LAN.Gateway)+mutedStyle.Render("  ·  press o to open"))
+	}
+	const maxDevs = 4
+	for i, d := range a.LAN.Devices {
+		if i >= maxDevs {
+			break
+		}
+		style := textStyle
+		switch d.Kind {
+		case "router":
+			style = boldStyle
+		case "this PC":
+			style = greenBold
+		}
+		devBox = append(devBox, style.Render(fmt.Sprintf("%-15s  %-17s  %s", d.IP, d.MAC, d.Kind)))
+	}
+	if len(a.LAN.Devices) > maxDevs {
+		devBox = append(devBox, mutedStyle.Render(fmt.Sprintf("… and %d more device(s)", len(a.LAN.Devices)-maxDevs)))
+	}
+	status := fmt.Sprintf("Devices seen: %d   ·   press s to sweep your subnet for more", len(a.LAN.Devices))
+	if m.sweeping {
+		status = "↻ sweeping your subnet…"
+	}
+	devBox = append(devBox, mutedStyle.Render(status))
+	appendBox(devBox...)
+
+	// Findings box.
+	findBox := []string{sectionStyle.Render("FINDINGS")}
+	const maxFindings = 6
+	for i, f := range a.Findings {
+		if i >= maxFindings {
+			break
+		}
+		findBox = append(findBox, findingTag(f.Level)+" "+textStyle.Render(truncate(f.Text, max(contentW-8, 20))))
+	}
+	appendBox(findBox...)
+
+	return lines
+}
+
+// ----- shared -----
+
+func (m model) boxWidth() int {
+	contentW := 92
+	if m.width > 0 && m.width-6 < contentW {
+		contentW = m.width - 6
+	}
+	if contentW < 30 {
+		contentW = 30
+	}
+	return contentW
+}
+
+func (m model) helpLine() string {
+	if m.promptActive {
+		return boldStyle.Render("enter") + mutedStyle.Render(" connect  ·  ") + boldStyle.Render("esc") + mutedStyle.Render(" cancel  ·  ") + boldStyle.Render("backspace") + mutedStyle.Render(" delete")
+	}
+	var keys []string
+	switch m.tab {
+	case tabAudit:
+		keys = append(keys,
+			boldStyle.Render("↑/↓")+mutedStyle.Render(" or ")+boldStyle.Render("j/k")+mutedStyle.Render(" scroll"),
+			boldStyle.Render("s")+mutedStyle.Render(" sweep subnet"),
+			boldStyle.Render("o")+mutedStyle.Render(" open router"),
+		)
+	case tabSurround:
+		keys = append(keys,
+			boldStyle.Render("↑/↓")+mutedStyle.Render(" or ")+boldStyle.Render("j/k")+mutedStyle.Render(" move"),
+			boldStyle.Render("enter")+mutedStyle.Render(" connect"),
+			boldStyle.Render("d")+mutedStyle.Render(" disconnect"),
+			boldStyle.Render("p")+mutedStyle.Render(" password"),
+		)
+		if m.selectedConnected() {
+			keys = append(keys, boldStyle.Render("s")+mutedStyle.Render(" sweep devices"))
+		}
+	case tabSaved:
+		keys = append(keys,
+			boldStyle.Render("↑/↓")+mutedStyle.Render(" or ")+boldStyle.Render("j/k")+mutedStyle.Render(" move"),
+			boldStyle.Render("p")+mutedStyle.Render(" show/hide passwords"),
+		)
+	default:
+		keys = append(keys,
+			boldStyle.Render("↑/↓")+mutedStyle.Render(" or ")+boldStyle.Render("j/k")+mutedStyle.Render(" move"),
+			boldStyle.Render("p")+mutedStyle.Render(" password"),
+		)
+		if m.selectedConnected() {
+			keys = append(keys, boldStyle.Render("s")+mutedStyle.Render(" sweep devices"))
+		}
+	}
+	keys = append(keys,
+		boldStyle.Render("1/2/3/4")+mutedStyle.Render(" tab"),
+		boldStyle.Render("r")+mutedStyle.Render(" rescan"),
+		boldStyle.Render("q")+mutedStyle.Render(" quit"),
+		mutedStyle.Render("auto 15s"),
+	)
+	return strings.Join(keys, mutedStyle.Render("  ·  "))
+}
+
+// ---------- connect (Surrounding tab) ----------
+
+func connectSavedCmd(ssid, ifName string) tea.Cmd {
+	return func() tea.Msg {
+		args := []string{"wlan", "connect", "name=" + ssid, "ssid=" + ssid}
+		if ifName != "" {
+			args = append(args, "interface="+ifName)
+		}
+		_, err := runNetsh(args...)
+		return connectDoneMsg{ssid: ssid, err: err}
+	}
+}
+
+func connectNewCmd(ssid, password, security, ifName string) tea.Cmd {
+	return func() tea.Msg {
+		err := ConnectNewNetwork(ssid, password, security, ifName)
+		return connectDoneMsg{ssid: ssid, err: err}
+	}
+}
+
+func disconnectCmd(ifName string) tea.Cmd {
+	return func() tea.Msg {
+		args := []string{"wlan", "disconnect"}
+		if ifName != "" {
+			args = append(args, "interface="+ifName)
+		}
+		_, err := runNetsh(args...)
+		return connectDoneMsg{err: err, disconnected: true}
+	}
+}
+
+// beginConnect starts a connection to the selected Surrounding-tab network.
+func (m model) beginConnect() (tea.Model, tea.Cmd) {
+	entries := m.surroundingEntries()
+	if len(entries) == 0 {
+		return m, nil
+	}
+	e := entries[clamp(m.surroundCur, 0, len(entries)-1)]
+	if e.SSID == "" {
+		m.statusMsg = "Cannot connect: the network name is hidden."
+		m.statusMsgAt = time.Now()
+		return m, nil
+	}
+	if e.Connected {
+		m.statusMsg = "Already connected to " + e.SSID + "."
+		m.statusMsgAt = time.Now()
+		return m, nil
+	}
+	if m.savedProfileFor(e.SSID) != nil {
+		m.connecting = true
+		m.statusMsg = "Connecting to " + e.SSID + " (saved profile)…"
+		m.statusMsgAt = time.Now()
+		return m, connectSavedCmd(e.SSID, m.iface.Name)
+	}
+	sec := strings.ToLower(e.Security)
+	switch {
+	case sec == "" || strings.Contains(sec, "open"):
+		m.connecting = true
+		m.statusMsg = "Connecting to open network " + e.SSID + "…"
+		m.statusMsgAt = time.Now()
+		return m, connectNewCmd(e.SSID, "", e.Security, m.iface.Name)
+	case strings.Contains(sec, "wep"), strings.Contains(sec, "enterprise"):
+		m.statusMsg = "The prototype connects only to Open and WPA/WPA2/WPA3-Personal networks."
+		m.statusMsgAt = time.Now()
+		return m, nil
+	}
+	m.promptActive = true
+	m.promptSSID = e.SSID
+	m.promptSec = e.Security
+	m.promptInput = ""
+	m.promptErr = ""
+	return m, nil
+}
+
+// handlePromptKey handles keys while the password prompt is open.
+func (m model) handlePromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c":
+		return m, tea.Quit
+	case "esc":
+		m.promptActive = false
+		m.promptInput = ""
+		m.promptErr = ""
+	case "enter":
+		if len([]rune(m.promptInput)) < 8 {
+			m.promptErr = "Password must be at least 8 characters."
+			return m, nil
+		}
+		ssid, sec, pw := m.promptSSID, m.promptSec, m.promptInput
+		m.promptActive = false
+		m.promptInput = ""
+		m.promptErr = ""
+		m.connecting = true
+		m.statusMsg = "Connecting to " + ssid + "…"
+		m.statusMsgAt = time.Now()
+		return m, connectNewCmd(ssid, pw, sec, m.iface.Name)
+	case "backspace", "ctrl+h":
+		r := []rune(m.promptInput)
+		if len(r) > 0 {
+			m.promptInput = string(r[:len(r)-1])
+		}
+	case " ":
+		m.promptInput += " "
+		m.promptErr = ""
+	default:
+		if msg.Type == tea.KeyRunes {
+			m.promptInput += string(msg.Runes)
+			m.promptErr = ""
+		}
+	}
+	return m, nil
+}
+
+func (m model) promptBox() string {
+	contentW := m.boxWidth()
+	head := boldStyle.Render(truncate("Connect to "+m.promptSSID+"   ("+m.promptSec+")", contentW))
+	masked := strings.Repeat("•", len([]rune(m.promptInput)))
+	line2 := mutedStyle.Render("Password  ") + greenBold.Render(masked) + mutedStyle.Render("▏")
+	lines := []string{head, line2}
+	if m.promptErr != "" {
+		lines = append(lines, redBold.Render(truncate(m.promptErr, contentW)))
+	}
+	lines = append(lines, mutedStyle.Render("Enter connect · Esc cancel · Backspace delete"))
+	return boxStyle.Render(lipgloss.JoinVertical(lipgloss.Left, lines...))
+}
+
+// ---------- helpers ----------
+
+func signalBar(pct int) string {
+	const cells = 10
+	filled := (clamp(pct, 0, 100)*cells + 50) / 100
+	return strings.Repeat("█", filled) + strings.Repeat("░", cells-filled)
+}
+
+func bandLabel(ap AccessPoint) string {
+	switch {
+	case ap.Band != "" && ap.Channel > 0:
+		return fmt.Sprintf("%s · %d", ap.Band, ap.Channel)
+	case ap.Band != "":
+		return ap.Band
+	case ap.Channel > 0:
+		return fmt.Sprintf("ch %d", ap.Channel)
+	default:
+		return "—"
+	}
+}
+
+func securityLabel(n Network) string {
+	if n.Security == "" {
+		return "—"
+	}
+	return n.Security
+}
+
+func stationsLabel(ap AccessPoint) string {
+	if !ap.HasStations {
+		return "—"
+	}
+	return strconv.Itoa(ap.Stations)
+}
+
+func clamp(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// truncate shortens s to w terminal cells and adds "…" when it is cut.
+func truncate(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= w {
+		return s
+	}
+	if w == 1 {
+		return "…"
+	}
+	r := []rune(s)
+	for len(r) > 0 && lipgloss.Width(string(r))+1 > w {
+		r = r[:len(r)-1]
+	}
+	return string(r) + "…"
+}
+
+// pad makes s exactly w terminal cells wide (truncating when needed).
+func pad(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	s = truncate(s, w)
+	if d := w - lipgloss.Width(s); d > 0 {
+		s += strings.Repeat(" ", d)
+	}
+	return s
+}
+
+// ---------- entry point ----------
+
+func main() {
+	once := flag.Bool("once", false, "print one scan (networks, saved profiles, audit) as text and exit; passwords stay masked")
+	flag.Parse()
+
+	if *once {
+		runOnce()
+		return
+	}
+
+	p := tea.NewProgram(newModel(), tea.WithAltScreen())
+	if _, err := p.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "free_wifi_prototype error:", err)
+		os.Exit(1)
+	}
+}
+
+// runOnce prints one scan as plain text. Passwords are never printed here;
+// only their length and a short hash are shown so the parser can be checked.
+func runOnce() {
+	nets, iface, err := ScanWiFi()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "network scan failed:", err)
+	} else {
+		if iface.Connected {
+			fmt.Printf("Connected: %s  %d%% (%d dBm)  %s ch %d  %s\n", iface.SSID, iface.Signal, iface.Rssi, iface.Band, iface.Channel, iface.Security)
+		} else {
+			fmt.Println("Not connected")
+		}
+		for _, n := range nets {
+			ap := n.BestAP()
+			name := n.SSID
+			if name == "" {
+				name = "(hidden)"
+			}
+			tag := ""
+			if n.Connected {
+				tag = "  [CONNECTED]"
+			}
+			fmt.Printf("%-26s %3d%%  %-10s  %-16s  %s  clients=%-3s%s\n",
+				name, ap.Signal, bandLabel(ap), n.Security, ap.BSSID, stationsLabel(ap), tag)
+		}
+
+		fmt.Println()
+		apCount := 0
+		for _, n := range nets {
+			apCount += len(n.APs)
+		}
+		fmt.Printf("Surrounding access points: %d (from %d network(s))\n", apCount, len(nets))
+		for _, n := range nets {
+			name := n.SSID
+			if name == "" {
+				name = "(hidden)"
+			}
+			for _, ap := range n.APs {
+				fmt.Printf("  %-26s %3d%%  %-10s  %-16s  %s  clients=%-3s\n",
+					name, ap.Signal, bandLabel(ap), n.Security, ap.BSSID, stationsLabel(ap))
+			}
+		}
+	}
+
+	fmt.Println()
+	profiles, perr := ScanProfiles()
+	if perr != nil {
+		fmt.Fprintln(os.Stderr, "saved profile scan failed:", perr)
+		os.Exit(1)
+	}
+	fmt.Printf("Saved Wi-Fi profiles on this PC: %d (passwords masked; shown only in the app with p)\n", len(profiles))
+	for _, p := range profiles {
+		pass := "(none)"
+		if p.HasPassword {
+			sum := sha256.Sum256([]byte(p.Password))
+			pass = fmt.Sprintf("set len=%d sha256=%s…", len(p.Password), hex.EncodeToString(sum[:])[:8])
+		}
+		fmt.Printf("%-30s %-16s %-8s %s\n", p.Name, p.Security, p.Cipher, pass)
+	}
+
+	fmt.Println()
+	audit := buildAudit(nets, iface, profiles)
+	if audit != nil {
+		fmt.Printf("Audit overall: %s\n", audit.Rating)
+		for _, f := range audit.Findings {
+			fmt.Printf("[%s] %s\n", f.Level, f.Text)
+		}
+		if audit.PW != nil {
+			fmt.Printf("Password strength: %s  len=%d  bits=%.0f  score=%d\n", audit.PW.Rating, audit.PW.Length, audit.PW.Bits, audit.PW.Score)
+		}
+		if audit.LAN.LocalIP != "" {
+			fmt.Printf("LAN: %s/%d  gateway=%s  devices=%d\n", audit.LAN.LocalIP, maskPrefix(audit.LAN.Mask), audit.LAN.Gateway, len(audit.LAN.Devices))
+			for _, d := range audit.LAN.Devices {
+				fmt.Printf("  %-15s  %-17s  %s\n", d.IP, d.MAC, d.Kind)
+			}
+		}
+		for _, adv := range audit.Channels {
+			fmt.Printf("Channel picker: %s  suggested=%d", adv.Band, adv.Suggested)
+			if len(adv.Alternates) > 0 {
+				fmt.Printf("  alsoOK=%v", adv.Alternates)
+			}
+			if adv.HasNearby {
+				fmt.Printf("  nearby: %s", channelUseText(adv.Used))
+			} else {
+				fmt.Printf("  nearby: none")
+			}
+			fmt.Println()
+		}
+	}
+}
