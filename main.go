@@ -76,6 +76,7 @@ type model struct {
 	scanning bool
 
 	promptActive bool
+	promptMode   int // promptPassword, promptHiddenSSID or promptHiddenPass
 	promptSSID   string
 	promptSec    string
 	promptInput  string
@@ -90,7 +91,21 @@ type model struct {
 	speedPct     int
 	speed        *SpeedResult
 	speedCh      chan tea.Msg
+
+	qrActive  bool
+	qrSSID    string
+	qrSec     string
+	qrPass    string
+	qrHasPass bool
+	qrLines   []string
 }
+
+// Prompt steps.
+const (
+	promptPassword = iota
+	promptHiddenSSID
+	promptHiddenPass
+)
 
 func newModel() model { return model{width: 120, height: 40, scanning: true, splash: true} }
 
@@ -142,6 +157,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.splash = false
 			return m, nil
 		}
+		if m.qrActive {
+			if msg.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
+			m.qrActive = false
+			m.qrLines = nil
+			return m, nil
+		}
 		if m.promptActive {
 			return m.handlePromptKey(msg)
 		}
@@ -177,6 +200,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if canSweep && !m.sweeping && m.iface.Name != "" {
 				m.sweeping = true
 				return m, sweepCmd(m.iface.Name)
+			}
+		case "w":
+			if m.tab != tabAudit {
+				m.openQRShare()
+			}
+		case "h":
+			if m.tab == tabSurround && !m.connecting {
+				m.promptActive = true
+				m.promptMode = promptHiddenSSID
+				m.promptSSID = ""
+				m.promptSec = ""
+				m.promptInput = ""
+				m.promptErr = ""
 			}
 		case "enter":
 			if m.tab == tabSurround && !m.connecting {
@@ -621,6 +657,9 @@ func (m model) View() string {
 	if m.splash {
 		return m.splashView()
 	}
+	if m.qrActive {
+		return m.qrView()
+	}
 	width := m.width
 	if width <= 0 {
 		width = 110
@@ -724,7 +763,11 @@ func (m model) networksView(b *strings.Builder, width int) {
 	if connected > 0 {
 		left += fmt.Sprintf(" · %d connected", connected)
 	}
-	b.WriteString(" " + mutedStyle.Render(left) + m.scanState() + "\n\n")
+	b.WriteString(" " + mutedStyle.Render(left) + m.scanState() + "\n")
+	if m.statusMsg != "" && (m.connecting || time.Since(m.statusMsgAt) < 20*time.Second) {
+		b.WriteString(" " + boldStyle.Render(truncate(m.statusMsg, max(width-4, 30))) + "\n")
+	}
+	b.WriteString("\n")
 
 	sepW := l.rowWidth()
 	if sepW > width-2 {
@@ -1158,7 +1201,11 @@ func (m model) savedView(b *strings.Builder, width int) {
 	} else {
 		line += "  " + mutedStyle.Render("· passwords hidden")
 	}
-	b.WriteString(" " + line + m.scanState() + "\n\n")
+	b.WriteString(" " + line + m.scanState() + "\n")
+	if m.statusMsg != "" && (m.connecting || time.Since(m.statusMsgAt) < 20*time.Second) {
+		b.WriteString(" " + boldStyle.Render(truncate(m.statusMsg, max(width-4, 30))) + "\n")
+	}
+	b.WriteString("\n")
 
 	sl := savedLayoutFor(width)
 	sepW := sl.rowWidth()
@@ -1512,8 +1559,10 @@ func (m model) helpLine() string {
 		keys = append(keys,
 			boldStyle.Render("↑/↓")+mutedStyle.Render(" or ")+boldStyle.Render("j/k")+mutedStyle.Render(" move"),
 			boldStyle.Render("enter")+mutedStyle.Render(" connect"),
+			boldStyle.Render("h")+mutedStyle.Render(" hidden network"),
 			boldStyle.Render("d")+mutedStyle.Render(" disconnect"),
 			boldStyle.Render("p")+mutedStyle.Render(" password"),
+			boldStyle.Render("w")+mutedStyle.Render(" share QR"),
 		)
 		if m.selectedConnected() {
 			keys = append(keys, boldStyle.Render("s")+mutedStyle.Render(" sweep devices"))
@@ -1522,11 +1571,13 @@ func (m model) helpLine() string {
 		keys = append(keys,
 			boldStyle.Render("↑/↓")+mutedStyle.Render(" or ")+boldStyle.Render("j/k")+mutedStyle.Render(" move"),
 			boldStyle.Render("p")+mutedStyle.Render(" show/hide passwords"),
+			boldStyle.Render("w")+mutedStyle.Render(" share QR"),
 		)
 	default:
 		keys = append(keys,
 			boldStyle.Render("↑/↓")+mutedStyle.Render(" or ")+boldStyle.Render("j/k")+mutedStyle.Render(" move"),
 			boldStyle.Render("p")+mutedStyle.Render(" password"),
+			boldStyle.Render("w")+mutedStyle.Render(" share QR"),
 		)
 		if m.selectedConnected() {
 			keys = append(keys, boldStyle.Render("s")+mutedStyle.Render(" sweep devices"))
@@ -1572,6 +1623,80 @@ func disconnectCmd(ifName string) tea.Cmd {
 	}
 }
 
+func connectHiddenCmd(ssid, password, ifName string) tea.Cmd {
+	return func() tea.Msg {
+		err := ConnectHiddenNetwork(ssid, password, ifName)
+		return connectDoneMsg{ssid: ssid, err: err}
+	}
+}
+
+// selectedShareProfile returns the saved profile for the selected row on the
+// current tab, or nil when the row has no saved profile on this PC.
+func (m model) selectedShareProfile() *WiFiProfile {
+	switch m.tab {
+	case tabSaved:
+		if len(m.profiles) == 0 {
+			return nil
+		}
+		return &m.profiles[clamp(m.savedCur, 0, len(m.profiles)-1)]
+	case tabSurround:
+		entries := m.surroundingEntries()
+		if len(entries) == 0 {
+			return nil
+		}
+		return m.savedProfileFor(entries[clamp(m.surroundCur, 0, len(entries)-1)].SSID)
+	default:
+		if m.cursor < 0 || m.cursor >= len(m.networks) {
+			return nil
+		}
+		return m.savedProfileFor(m.networks[m.cursor].SSID)
+	}
+}
+
+// openQRShare builds the Wi-Fi QR code for the selected saved profile.
+func (m *model) openQRShare() {
+	prof := m.selectedShareProfile()
+	if prof == nil {
+		m.statusMsg = "QR share needs a Wi-Fi profile saved on this PC."
+		m.statusMsgAt = time.Now()
+		return
+	}
+	payload := wifiQRPayload(prof.Name, prof.Password, prof.Security)
+	mod, err := qrEncode(payload)
+	if err != nil {
+		m.statusMsg = "Could not build the QR code: " + err.Error()
+		m.statusMsgAt = time.Now()
+		return
+	}
+	m.qrActive = true
+	m.qrSSID = prof.Name
+	m.qrSec = prof.Security
+	m.qrPass = prof.Password
+	m.qrHasPass = prof.HasPassword && prof.Password != ""
+	m.qrLines = renderQR(mod)
+}
+
+func (m model) qrView() string {
+	var b strings.Builder
+	b.WriteString("\n " + titleStyle.Render("SHARE WI-FI · scan with your phone camera") + "\n\n")
+	sec := m.qrSec
+	if sec == "" {
+		sec = "Unknown security"
+	}
+	b.WriteString(" " + boldStyle.Render(m.qrSSID) + mutedStyle.Render("  ·  "+sec) + "\n")
+	if m.qrHasPass {
+		b.WriteString(" " + mutedStyle.Render("Password  ") + greenBold.Render(m.qrPass) + "\n\n")
+	} else {
+		b.WriteString(" " + mutedStyle.Render("Password  none (open network)") + "\n\n")
+	}
+	for _, ln := range m.qrLines {
+		b.WriteString(" " + ln + "\n")
+	}
+	b.WriteString("\n " + mutedStyle.Render("Point the phone camera at the code to join this Wi-Fi.") + "\n")
+	b.WriteString(" " + mutedStyle.Render("Only share your own Wi-Fi.  Press any key to close.") + "\n")
+	return b.String()
+}
+
 // beginConnect starts a connection to the selected Surrounding-tab network.
 func (m model) beginConnect() (tea.Model, tea.Cmd) {
 	entries := m.surroundingEntries()
@@ -1580,7 +1705,7 @@ func (m model) beginConnect() (tea.Model, tea.Cmd) {
 	}
 	e := entries[clamp(m.surroundCur, 0, len(entries)-1)]
 	if e.SSID == "" {
-		m.statusMsg = "Cannot connect: the network name is hidden."
+		m.statusMsg = "Hidden network. Press h to type its name, then connect."
 		m.statusMsgAt = time.Now()
 		return m, nil
 	}
@@ -1615,16 +1740,48 @@ func (m model) beginConnect() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// handlePromptKey handles keys while the password prompt is open.
+// handlePromptKey handles keys while a password or hidden-network prompt is open.
 func (m model) handlePromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+c":
 		return m, tea.Quit
 	case "esc":
 		m.promptActive = false
+		m.promptMode = promptPassword
 		m.promptInput = ""
 		m.promptErr = ""
 	case "enter":
+		switch m.promptMode {
+		case promptHiddenSSID:
+			if strings.TrimSpace(m.promptInput) == "" {
+				m.promptErr = "Type the hidden network name."
+				return m, nil
+			}
+			if len([]rune(m.promptInput)) > 32 {
+				m.promptErr = "Network names have at most 32 characters."
+				return m, nil
+			}
+			m.promptSSID = m.promptInput
+			m.promptMode = promptHiddenPass
+			m.promptInput = ""
+			m.promptErr = ""
+			return m, nil
+		case promptHiddenPass:
+			pw := m.promptInput
+			if pw != "" && len([]rune(pw)) < 8 {
+				m.promptErr = "Use at least 8 characters, or leave it empty for an open network."
+				return m, nil
+			}
+			ssid := m.promptSSID
+			m.promptActive = false
+			m.promptMode = promptPassword
+			m.promptInput = ""
+			m.promptErr = ""
+			m.connecting = true
+			m.statusMsg = "Connecting to hidden network " + ssid + "…"
+			m.statusMsgAt = time.Now()
+			return m, connectHiddenCmd(ssid, pw, m.iface.Name)
+		}
 		if len([]rune(m.promptInput)) < 8 {
 			m.promptErr = "Password must be at least 8 characters."
 			return m, nil
@@ -1656,14 +1813,33 @@ func (m model) handlePromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m model) promptBox() string {
 	contentW := m.boxWidth()
-	head := boldStyle.Render(truncate("Connect to "+m.promptSSID+"   ("+m.promptSec+")", contentW))
-	masked := strings.Repeat("•", len([]rune(m.promptInput)))
-	line2 := mutedStyle.Render("Password  ") + greenBold.Render(masked) + mutedStyle.Render("▏")
-	lines := []string{head, line2}
-	if m.promptErr != "" {
-		lines = append(lines, redBold.Render(truncate(m.promptErr, contentW)))
+	var lines []string
+	switch m.promptMode {
+	case promptHiddenSSID:
+		lines = append(lines, boldStyle.Render(truncate("Connect to a hidden network   (name not broadcast)", contentW)))
+		lines = append(lines, mutedStyle.Render("Network name  ")+greenBold.Render(m.promptInput)+mutedStyle.Render("▏"))
+		if m.promptErr != "" {
+			lines = append(lines, redBold.Render(truncate(m.promptErr, contentW)))
+		}
+		lines = append(lines, mutedStyle.Render("Enter next · Esc cancel · Backspace delete"))
+	case promptHiddenPass:
+		lines = append(lines, boldStyle.Render(truncate("Hidden network "+m.promptSSID, contentW)))
+		masked := strings.Repeat("•", len([]rune(m.promptInput)))
+		lines = append(lines, mutedStyle.Render("Password  ")+greenBold.Render(masked)+mutedStyle.Render("▏")+mutedStyle.Render("  (leave empty for an open network)"))
+		if m.promptErr != "" {
+			lines = append(lines, redBold.Render(truncate(m.promptErr, contentW)))
+		}
+		lines = append(lines, mutedStyle.Render("Enter connect · Esc cancel · Backspace delete"))
+	default:
+		head := boldStyle.Render(truncate("Connect to "+m.promptSSID+"   ("+m.promptSec+")", contentW))
+		masked := strings.Repeat("•", len([]rune(m.promptInput)))
+		line2 := mutedStyle.Render("Password  ") + greenBold.Render(masked) + mutedStyle.Render("▏")
+		lines = append(lines, head, line2)
+		if m.promptErr != "" {
+			lines = append(lines, redBold.Render(truncate(m.promptErr, contentW)))
+		}
+		lines = append(lines, mutedStyle.Render("Enter connect · Esc cancel · Backspace delete"))
 	}
-	lines = append(lines, mutedStyle.Render("Enter connect · Esc cancel · Backspace delete"))
 	return boxStyle.Render(lipgloss.JoinVertical(lipgloss.Left, lines...))
 }
 

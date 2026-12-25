@@ -21,12 +21,15 @@ FENRIR WIFI helps you see and manage the Wi-Fi around your Windows PC.
 - **Open your router admin page.** One key opens `https://<gateway>` in your browser, where you can change Wi-Fi settings.
 - **Pick a better channel.** Suggests the least busy 2.4 GHz and 5 GHz channels for your router, based on nearby access points.
 - **Test your internet speed.** Press `t` on the Audit tab to measure ping, download and upload speed. It shows live numbers while it runs, then a short verdict. It uses the Cloudflare test server and about 15 MB of data (10 MB down, 5 MB up) per test.
+- **Share Wi-Fi by QR code.** Press `w` on a saved network to show a QR code. Point your phone camera at the code to join the network without typing the password. The code is made inside the app and is never sent to a server.
+- **Connect to a hidden network.** On the Surrounding tab, press `h`, type the hidden network name, then type the password. Leave the password empty for an open hidden network.
 
 ## What it cannot do
 
 - It **cannot show or recover the password of a Wi-Fi network that is not saved on this PC.** The scan data has no password in it. Windows only gives keys for profiles saved on this PC.
 - It does not capture handshakes or crack passwords.
-- The connector supports **Open** and **WPA/WPA2/WPA3-Personal** networks only. Hidden networks, WEP and Enterprise networks show a message and are not connected.
+- The connector supports **Open** and **WPA/WPA2/WPA3-Personal** networks only. WEP and Enterprise networks show a message and are not connected.
+- QR share works only for networks with a profile saved on this PC. It cannot make a QR code for a network that is not saved here.
 - Changing your router's channel or password must be done in the router admin page (press `o` on the Audit tab), not in this app.
 
 Use it only on Wi-Fi and routers that you own or have permission to test.
@@ -81,6 +84,7 @@ The app also rescans on its own every 15 seconds.
 |---|---|
 | `↑`/`↓` or `j`/`k` | Move the selection |
 | `p` | Show or hide the saved password for the selected network |
+| `w` | Show a QR code to share the selected saved network |
 | `s` | Sweep the local subnet for devices (only when the connected network is selected) |
 
 ### Tab 2 — Saved Wi-Fi
@@ -89,6 +93,7 @@ The app also rescans on its own every 15 seconds.
 |---|---|
 | `↑`/`↓` or `j`/`k` | Move the selection |
 | `p` | Show or hide all saved passwords |
+| `w` | Show a QR code to share the selected saved network |
 
 ### Tab 3 — Audit
 
@@ -110,8 +115,10 @@ The Audit tab also includes the **Channel Picker**. It reads nearby access point
 |---|---|
 | `↑`/`↓` or `j`/`k` | Move the selection |
 | `Enter` | Connect to the selected access point |
+| `h` | Connect to a hidden network (type its name and password) |
 | `d` | Disconnect from the current Wi-Fi |
 | `p` | Show or hide the saved password for the selected network |
+| `w` | Show a QR code to share the selected saved network |
 | `s` | Sweep local devices (only when the connected network is selected) |
 
 What `Enter` does depends on the selected network:
@@ -119,7 +126,8 @@ What `Enter` does depends on the selected network:
 - **Saved profile on this PC:** connects with that profile.
 - **Open network:** connects with a temporary profile.
 - **New WPA/WPA2/WPA3-Personal network:** opens a password prompt.
-- **Hidden, WEP or Enterprise:** shows a message that the app does not connect to it.
+- **Hidden network:** shows a message to press `h` and type the name.
+- **WEP or Enterprise:** shows a message that the app does not connect to it.
 
 ### Password prompt
 
@@ -132,6 +140,23 @@ What `Enter` does depends on the selected network:
 
 The password must have at least 8 characters.
 
+### Hidden network prompt
+
+Press `h` on the Surrounding tab. Type the network name, press `Enter`, then type the password.
+
+| Key | Action |
+|---|---|
+| Letters and symbols | Type the network name or password |
+| `Backspace` | Delete the last character |
+| `Enter` | Go to the password step, or connect |
+| `Esc` | Cancel and go back |
+
+The network name can have at most 32 characters. Leave the password empty to connect to an open hidden network. A password must have at least 8 characters. The app builds a WLAN profile with the `nonBroadcast` flag so Windows can find the hidden network.
+
+### Wi-Fi QR share
+
+Press `w` on the Networks, Saved Wi-Fi, or Surrounding tab for a network saved on this PC. The QR code uses the standard `WIFI:T:WPA;S:<name>;P:<password>;;` text. Open networks use `T:nopass`. The code is drawn in the terminal with white and black blocks and a white border. Press any key to close the QR page.
+
 ## How it works
 
 | File | Role |
@@ -141,7 +166,8 @@ The password must have at least 8 characters.
 | `wifi.go` | Adapter state and nearby scan parsing (`netsh wlan show networks mode=bssid`) |
 | `wlan_scan.go` | Asks Windows to scan now through `wlanapi.dll` (`WlanScan`) |
 | `profiles.go` | Saved profiles on this PC and their keys (`netsh wlan show profile key=clear`) |
-| `connect.go` | Builds a WLAN profile XML, adds it and connects |
+| `connect.go` | Builds a WLAN profile XML (normal or hidden), adds it and connects |
+| `qr.go` | Wi-Fi QR code: own encoder (byte mode, error correction L, versions 1–10), terminal drawing, `WIFI:` payload |
 | `audit.go` | Connection audit, password strength, findings |
 | `channels.go` | Channel picker for 2.4 GHz and 5 GHz |
 | `speed.go` | Internet speed test: ping, download, upload |
