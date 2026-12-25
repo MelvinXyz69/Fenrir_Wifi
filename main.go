@@ -83,6 +83,13 @@ type model struct {
 	connecting   bool
 	statusMsg    string
 	statusMsgAt  time.Time
+
+	speedRunning bool
+	speedStage   string
+	speedLive    float64
+	speedPct     int
+	speed        *SpeedResult
+	speedCh      chan tea.Msg
 }
 
 func newModel() model { return model{width: 120, height: 40, scanning: true, splash: true} }
@@ -197,6 +204,23 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 			}
+		case "t":
+			if m.tab == tabAudit {
+				if m.speedRunning {
+					m.statusMsg = "Speed test is already running…"
+					m.statusMsgAt = time.Now()
+					break
+				}
+				m.speedCh, _ = startSpeedTest()
+				m.speedRunning = true
+				m.speedStage = "latency"
+				m.speedLive = 0
+				m.speedPct = 0
+				m.auditScroll = 0
+				m.statusMsg = "Testing internet speed…"
+				m.statusMsgAt = time.Now()
+				return m, waitSpeedCmd(m.speedCh)
+			}
 		case "up", "k":
 			if m.tab == tabAudit {
 				if m.auditScroll > 0 {
@@ -275,6 +299,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.audit != nil {
 			m.audit.LAN = msg.lan
 		}
+
+	case speedProgressMsg:
+		m.speedStage = msg.stage
+		m.speedLive = msg.mbps
+		m.speedPct = msg.pct
+		if m.speedCh != nil {
+			return m, waitSpeedCmd(m.speedCh)
+		}
+
+	case speedDoneMsg:
+		m.speedRunning = false
+		m.speedCh = nil
+		m.speed = msg.res
+		m.statusMsg = ""
 
 	case tickMsg:
 		cmds := []tea.Cmd{tickCmd()}
@@ -1289,6 +1327,9 @@ func (m model) auditLines(width int) []string {
 				textStyle.Render(fmt.Sprintf("Visible %d   ·   Open %d   ·   WEP %d   ·   WPA %d   ·   WPA2 %d   ·   WPA3 %d", n.Total, n.Open, n.WEP, n.WPA, n.WPA2, n.WPA3)),
 			)
 		}
+		if sp := m.speedBoxLines(m.boxWidth()); len(sp) > 0 {
+			appendBox(sp...)
+		}
 		return lines
 	}
 
@@ -1300,6 +1341,9 @@ func (m model) auditLines(width int) []string {
 	)
 	if m.statusMsg != "" && (m.connecting || time.Since(m.statusMsgAt) < 20*time.Second) {
 		lines = append(lines, boldStyle.Render(truncate(m.statusMsg, contentW)))
+	}
+	if sp := m.speedBoxLines(contentW); len(sp) > 0 {
+		appendBox(sp...)
 	}
 
 	// Connection and encryption box.
@@ -1461,6 +1505,7 @@ func (m model) helpLine() string {
 		keys = append(keys,
 			boldStyle.Render("↑/↓")+mutedStyle.Render(" or ")+boldStyle.Render("j/k")+mutedStyle.Render(" scroll"),
 			boldStyle.Render("s")+mutedStyle.Render(" sweep subnet"),
+			boldStyle.Render("t")+mutedStyle.Render(" speed test"),
 			boldStyle.Render("o")+mutedStyle.Render(" open router"),
 		)
 	case tabSurround:

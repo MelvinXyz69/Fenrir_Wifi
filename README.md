@@ -20,6 +20,7 @@ FENRIR WIFI helps you see and manage the Wi-Fi around your Windows PC.
 - **Find devices on your local network.** Shows the router, this PC, and other devices seen in the ARP table. A subnet sweep can find more.
 - **Open your router admin page.** One key opens `https://<gateway>` in your browser, where you can change Wi-Fi settings.
 - **Pick a better channel.** Suggests the least busy 2.4 GHz and 5 GHz channels for your router, based on nearby access points.
+- **Test your internet speed.** Press `t` on the Audit tab to measure ping, download and upload speed. It shows live numbers while it runs, then a short verdict. It uses the Cloudflare test server and about 15 MB of data (10 MB down, 5 MB up) per test.
 
 ## What it cannot do
 
@@ -96,9 +97,12 @@ The app also rescans on its own every 15 seconds.
 | `↑`/`↓` or `j`/`k` | Scroll the audit report |
 | `g` / `G` (or `Home` / `End`) | Jump to the top / bottom |
 | `s` | Sweep your subnet for more devices |
+| `t` | Run an internet speed test (ping, download, upload) |
 | `o` | Open your router admin page (`https://<gateway>`) in the browser |
 
-The Audit tab includes the **Channel Picker**. It reads nearby access points, leaves out your own access points, and suggests the least busy 2.4 GHz and 5 GHz channels. On 2.4 GHz it picks between channels 1, 6 and 11. On 5 GHz it scores standard channels and treats each 80 MHz block of four channels as one group.
+The Audit tab includes the **Internet Speed** box. Press `t` to start a test. It shows ping and jitter, then live download and upload speed, then the result: download speed, upload speed, and a verdict (FAST, GOOD, OK, SLOW). Speed bars are full at 100 Mbps. The test needs internet and runs through `speed.cloudflare.com`. If it fails, the box shows the reason; press `t` to try again.
+
+The Audit tab also includes the **Channel Picker**. It reads nearby access points, leaves out your own access points, and suggests the least busy 2.4 GHz and 5 GHz channels. On 2.4 GHz it picks between channels 1, 6 and 11. On 5 GHz it scores standard channels and treats each 80 MHz block of four channels as one group.
 
 ### Tab 4 — Surrounding
 
@@ -140,6 +144,7 @@ The password must have at least 8 characters.
 | `connect.go` | Builds a WLAN profile XML, adds it and connects |
 | `audit.go` | Connection audit, password strength, findings |
 | `channels.go` | Channel picker for 2.4 GHz and 5 GHz |
+| `speed.go` | Internet speed test: ping, download, upload |
 | `lan.go` | Local IP, gateway, ARP devices, subnet sweep, open browser |
 | `sweep.ps1` | Helper PowerShell script for the subnet sweep |
 
