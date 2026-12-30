@@ -23,6 +23,7 @@ FENRIR WIFI helps you see and manage the Wi-Fi around your Windows PC.
 - **Test your internet speed.** Press `t` on the Audit tab to measure ping, download and upload speed. It shows live numbers while it runs, then a short verdict. It uses the Cloudflare test server and about 15 MB of data (10 MB down, 5 MB up) per test.
 - **Share Wi-Fi by QR code.** Press `w` on a saved network to show a QR code. Point your phone camera at the code to join the network without typing the password. The code is made inside the app and is never sent to a server.
 - **Connect to a hidden network.** On the Surrounding tab, press `h`, type the hidden network name, then type the password. Leave the password empty for an open hidden network.
+- **See every device on your router.** The Router tab logs in to your router admin page and lists each device with its IP, band, signal, Wi-Fi rate and online time. It also shows the router web accounts, the recent admin logins and logouts from the router user log, and the traffic counters for the 2.4 GHz and 5 GHz bands with a short live speed sample. Unnamed online devices are marked so you can check them.
 
 ## What it cannot do
 
@@ -72,6 +73,7 @@ Print one scan as text and exit (passwords stay masked):
 | `2` | Saved Wi-Fi tab |
 | `3` | Audit tab |
 | `4` | Surrounding tab |
+| `5` | Router tab |
 | `Tab` / `Shift+Tab` | Next / previous tab |
 | `r` | Scan again now |
 | `q` or `Ctrl+C` | Quit |
@@ -129,6 +131,17 @@ What `Enter` does depends on the selected network:
 - **Hidden network:** shows a message to press `h` and type the name.
 - **WEP or Enterprise:** shows a message that the app does not connect to it.
 
+### Tab 5 — Router
+
+| Key | Action |
+|---|---|
+| `l` | Log in to the router admin page (username, then password) |
+| `r` or `Enter` | Read the device list, accounts and traffic counters again |
+| `o` | Open your router admin page in the browser |
+| `↑`/`↓` or `j`/`k` | Scroll the device list |
+
+The Router tab uses the same login as the router web page (`https://<gateway>`). Press `5` while you are on Wi-Fi and the login prompt opens at once, with the PLDT ONT default user `admin` filled in. The PLDT ONT default password is `1234`. Only log in to your own router. The login stays in memory only and is never written to disk. The tab refreshes on its own every 15 seconds while it is open. It shows the router device list, the per-station radio details, the per-band traffic counters (sent = router to devices, recv = devices to router), the router web accounts (`admin`, `adminpldt`) with the password state and last login, and the recent admin logins and logouts from the router user log (time, account, terminal and IP). A default admin password gets a warning. The Router tab works with the Huawei PLDT ONT page format; other routers may need a different page path.
+
 ### Password prompt
 
 | Key | Action |
@@ -172,6 +185,7 @@ Press `w` on the Networks, Saved Wi-Fi, or Surrounding tab for a network saved o
 | `channels.go` | Channel picker for 2.4 GHz and 5 GHz |
 | `speed.go` | Internet speed test: ping, download, upload |
 | `lan.go` | Local IP, gateway, ARP devices, subnet sweep, open browser |
+| `router.go` | Router admin login (HTTPS), device list, router accounts, admin login log, per-band traffic counters |
 | `sweep.ps1` | Helper PowerShell script for the subnet sweep |
 
 Connecting to a new network is done with our own code: the app builds a WLAN profile XML in a temp folder, adds it with `netsh wlan add profile`, connects with `netsh wlan connect`, then deletes the temp file.

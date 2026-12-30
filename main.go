@@ -33,6 +33,11 @@ type sweepDoneMsg struct {
 	lan LANInfo
 }
 
+type routerDoneMsg struct {
+	data RouterData
+	err  error
+}
+
 type connectDoneMsg struct {
 	ssid         string
 	err          error
@@ -50,6 +55,8 @@ const (
 	tabSaved
 	tabAudit
 	tabSurround
+	tabRouter
+	tabCount
 )
 
 type model struct {
@@ -98,6 +105,15 @@ type model struct {
 	qrPass    string
 	qrHasPass bool
 	qrLines   []string
+
+	routerUser     string
+	routerPass     string
+	routerLoggedIn bool
+	routerLoading  bool
+	routerErr      string
+	routerData     RouterData
+	routerLast     time.Time
+	routerScroll   int
 }
 
 // Prompt steps.
@@ -105,6 +121,8 @@ const (
 	promptPassword = iota
 	promptHiddenSSID
 	promptHiddenPass
+	promptRouterUser
+	promptRouterPass
 )
 
 func newModel() model { return model{width: 120, height: 40, scanning: true, splash: true} }
@@ -141,8 +159,52 @@ func tickCmd() tea.Cmd {
 	return tea.Tick(refreshEvery, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
 
-func nextTab(t tabID) tabID { return (t + 1) % 4 }
-func prevTab(t tabID) tabID { return (t + 3) % 4 }
+// routerGateway returns the router address for the current Wi-Fi connection.
+func (m model) routerGateway() string {
+	if m.audit != nil && m.audit.LAN.Gateway != "" {
+		return m.audit.LAN.Gateway
+	}
+	if m.iface.Connected && m.iface.Name != "" {
+		return gatewayFromIPConfig(m.iface.Name)
+	}
+	return ""
+}
+
+// startRouterFetch refreshes the Router tab. It asks for the router admin
+// login first when no login is known yet.
+func (m *model) startRouterFetch() tea.Cmd {
+	if m.routerLoading {
+		return nil
+	}
+	gw := m.routerGateway()
+	if gw == "" {
+		m.routerErr = "No router gateway found. Connect to Wi-Fi, then press r to scan."
+		return nil
+	}
+	if m.routerUser == "" || m.routerPass == "" {
+		m.promptActive = true
+		m.promptMode = promptRouterUser
+		m.promptInput = m.routerUser
+		if m.promptInput == "" {
+			m.promptInput = "admin"
+		}
+		m.promptErr = ""
+		return nil
+	}
+	m.routerLoading = true
+	m.routerErr = ""
+	return routerFetchCmd(gw, m.routerUser, m.routerPass)
+}
+
+func routerFetchCmd(gateway, user, pass string) tea.Cmd {
+	return func() tea.Msg {
+		data, err := FetchRouter(gateway, user, pass)
+		return routerDoneMsg{data: data, err: err}
+	}
+}
+
+func nextTab(t tabID) tabID { return (t + 1) % tabCount }
+func prevTab(t tabID) tabID { return (t + tabCount - 1) % tabCount }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -179,11 +241,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.tab = tabAudit
 		case "4":
 			m.tab = tabSurround
+		case "5":
+			if m.tab != tabRouter {
+				m.tab = tabRouter
+				// Open the login prompt at once when the tab has no session yet.
+				if !m.routerLoggedIn && !m.routerLoading && m.routerErr == "" && m.routerData.At.IsZero() {
+					cmd := m.startRouterFetch()
+					return m, cmd
+				}
+			}
 		case "tab":
 			m.tab = nextTab(m.tab)
 		case "shift+tab":
 			m.tab = prevTab(m.tab)
 		case "r":
+			if m.tab == tabRouter {
+				cmd := m.startRouterFetch()
+				return m, cmd
+			}
 			if !m.scanning {
 				m.scanning = true
 				return m, scanCmd()
@@ -202,7 +277,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, sweepCmd(m.iface.Name)
 			}
 		case "w":
-			if m.tab != tabAudit {
+			if m.tab != tabAudit && m.tab != tabRouter {
 				m.openQRShare()
 			}
 		case "h":
@@ -218,6 +293,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.tab == tabSurround && !m.connecting {
 				return m.beginConnect()
 			}
+			if m.tab == tabRouter {
+				cmd := m.startRouterFetch()
+				return m, cmd
+			}
+		case "l":
+			if m.tab == tabRouter {
+				m.promptActive = true
+				m.promptMode = promptRouterUser
+				m.promptInput = m.routerUser
+				if m.promptInput == "" {
+					m.promptInput = "admin"
+				}
+				m.promptErr = ""
+			}
 		case "d":
 			if m.tab == tabSurround && m.iface.Connected && !m.connecting && m.iface.Name != "" {
 				m.connecting = true
@@ -226,7 +315,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, disconnectCmd(m.iface.Name)
 			}
 		case "o":
-			if m.tab == tabAudit {
+			if m.tab == tabAudit || m.tab == tabRouter {
 				if m.audit == nil || m.audit.LAN.Gateway == "" {
 					m.statusMsg = "No router gateway found. Connect to Wi-Fi, then rescan."
 					m.statusMsgAt = time.Now()
@@ -258,29 +347,43 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, waitSpeedCmd(m.speedCh)
 			}
 		case "up", "k":
-			if m.tab == tabAudit {
+			switch m.tab {
+			case tabAudit:
 				if m.auditScroll > 0 {
 					m.auditScroll--
 				}
-			} else {
+			case tabRouter:
+				if m.routerScroll > 0 {
+					m.routerScroll--
+				}
+			default:
 				m.moveCursor(-1)
 			}
 		case "down", "j":
-			if m.tab == tabAudit {
+			switch m.tab {
+			case tabAudit:
 				m.auditScroll++
-			} else {
+			case tabRouter:
+				m.routerScroll++
+			default:
 				m.moveCursor(1)
 			}
 		case "g", "home":
-			if m.tab == tabAudit {
+			switch m.tab {
+			case tabAudit:
 				m.auditScroll = 0
-			} else {
+			case tabRouter:
+				m.routerScroll = 0
+			default:
 				m.setCursor(0)
 			}
 		case "G", "end":
-			if m.tab == tabAudit {
+			switch m.tab {
+			case tabAudit:
 				m.auditScroll = 1 << 20
-			} else {
+			case tabRouter:
+				m.routerScroll = 1 << 20
+			default:
 				m.setCursor(m.tabLen() - 1)
 			}
 		}
@@ -350,11 +453,31 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.speed = msg.res
 		m.statusMsg = ""
 
+	case routerDoneMsg:
+		m.routerLoading = false
+		m.routerLast = time.Now()
+		if msg.err != nil {
+			m.routerErr = msg.err.Error()
+			if strings.Contains(m.routerErr, "login failed") {
+				m.routerLoggedIn = false
+			}
+		} else {
+			m.routerErr = ""
+			m.routerData = msg.data
+			m.routerLoggedIn = true
+			m.routerScroll = 0
+		}
+
 	case tickMsg:
 		cmds := []tea.Cmd{tickCmd()}
 		if !m.scanning {
 			m.scanning = true
 			cmds = append(cmds, scanCmd())
+		}
+		if m.tab == tabRouter && m.routerLoggedIn && !m.routerLoading && !m.promptActive && time.Since(m.routerLast) >= refreshEvery {
+			if cmd := m.startRouterFetch(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		}
 		return m, tea.Batch(cmds...)
 	}
@@ -677,6 +800,8 @@ func (m model) View() string {
 		m.auditView(&b, width)
 	case tabSurround:
 		m.surroundView(&b, width)
+	case tabRouter:
+		m.routerView(&b, width)
 	default:
 		m.networksView(&b, width)
 	}
@@ -686,20 +811,22 @@ func (m model) View() string {
 }
 
 func (m model) tabBar() string {
-	net := fmt.Sprintf("[1] Networks (%d)", len(m.networks))
-	sav := fmt.Sprintf("[2] Saved Wi-Fi (%d)", len(m.profiles))
-	aud := "[3] Audit"
-	sur := fmt.Sprintf("[4] Surrounding (%d)", len(m.surroundingEntries()))
-	if m.tab == tabNetworks {
-		return tabActiveStyle.Render(net) + tabInactiveStyle.Render(sav) + tabInactiveStyle.Render(aud) + tabInactiveStyle.Render(sur)
+	names := []string{
+		fmt.Sprintf("[1] Networks (%d)", len(m.networks)),
+		fmt.Sprintf("[2] Saved Wi-Fi (%d)", len(m.profiles)),
+		"[3] Audit",
+		fmt.Sprintf("[4] Surrounding (%d)", len(m.surroundingEntries())),
+		"[5] Router",
 	}
-	if m.tab == tabSaved {
-		return tabInactiveStyle.Render(net) + tabActiveStyle.Render(sav) + tabInactiveStyle.Render(aud) + tabInactiveStyle.Render(sur)
+	var b strings.Builder
+	for i, name := range names {
+		if tabID(i) == m.tab {
+			b.WriteString(tabActiveStyle.Render(name))
+		} else {
+			b.WriteString(tabInactiveStyle.Render(name))
+		}
 	}
-	if m.tab == tabAudit {
-		return tabInactiveStyle.Render(net) + tabInactiveStyle.Render(sav) + tabActiveStyle.Render(aud) + tabInactiveStyle.Render(sur)
-	}
-	return tabInactiveStyle.Render(net) + tabInactiveStyle.Render(sav) + tabInactiveStyle.Render(aud) + tabActiveStyle.Render(sur)
+	return b.String()
 }
 
 func (m model) connectionLine() string {
@@ -1529,6 +1656,247 @@ func (m model) auditLines(width int) []string {
 	return lines
 }
 
+// ----- Router tab -----
+
+const (
+	wDevIP   = 15
+	wDevBand = 9
+	wDevSig  = 9
+	wDevRate = 11
+	wDevStat = 14
+)
+
+func (m model) routerView(b *strings.Builder, width int) {
+	if m.promptActive {
+		b.WriteString(" " + m.promptBox() + "\n\n")
+	}
+
+	gw := m.routerGateway()
+	if gw == "" {
+		gw = "—"
+	}
+	state := "not logged in"
+	if m.routerLoggedIn {
+		state = "logged in as " + m.routerUser
+	}
+	switch {
+	case m.routerLoading:
+		state += " · ↻ loading…"
+	case !m.routerLast.IsZero():
+		state += " · updated " + m.routerLast.Format("15:04:05")
+	}
+	b.WriteString(" " + mutedStyle.Render(truncate("Router "+gw+" · "+state, max(width-4, 30))) + "\n")
+	if m.routerErr != "" {
+		b.WriteString(" " + redBold.Render(truncate(m.routerErr, max(width-4, 30))) + "\n")
+	}
+	b.WriteString("\n")
+
+	if m.routerData.At.IsZero() {
+		if m.routerLoading {
+			b.WriteString(" " + lipgloss.NewStyle().Bold(true).Foreground(colYellow).Render("↻ reading the router device list and traffic counters…") + "\n")
+			return
+		}
+		b.WriteString(" " + mutedStyle.Render("Log in to your own router to see every device on it, the admin accounts and the traffic for each Wi-Fi band.") + "\n")
+		b.WriteString(" " + mutedStyle.Render("Press l to log in. The app uses the same login as the router web page.") + "\n")
+		b.WriteString(" " + mutedStyle.Render("PLDT ONT default login: user admin, password 1234. Change it in the router settings.") + "\n")
+		b.WriteString(" " + mutedStyle.Render("The login stays in memory only. Press o to open the router page in your browser.") + "\n")
+		return
+	}
+
+	devs := m.routerData.Devices
+	online, unnamed := 0, 0
+	for _, d := range devs {
+		if d.Online {
+			online++
+			if d.Name == "" {
+				unnamed++
+			}
+		}
+	}
+	b.WriteString(" " + mutedStyle.Render(fmt.Sprintf("%d device(s) on the router · %d online · %d unnamed online", len(devs), online, unnamed)) + "\n\n")
+
+	nameW := clamp(width-68, 12, 22)
+	rowW := nameW + 66
+	sepW := clamp(rowW, 20, max(width-2, 20))
+	hdr := pad("", 1) + " " + pad("DEVICE", nameW) + "  " + pad("IP", wDevIP) + "  " + pad("BAND", wDevBand) + "  " + pad("SIGNAL", wDevSig) + "  " + pad("RX/TX", wDevRate) + "  " + pad("STATUS", wDevStat)
+	b.WriteString(" " + headStyle.Render(hdr) + "\n")
+	b.WriteString(" " + mutedStyle.Render(strings.Repeat("─", sepW)) + "\n")
+
+	if len(devs) == 0 {
+		b.WriteString("\n " + mutedStyle.Render("The router reports no devices.") + "\n")
+	} else {
+		maxRows := max(m.height-38, 3)
+		if maxRows > len(devs) {
+			maxRows = len(devs)
+		}
+		scroll := clamp(m.routerScroll, 0, max(len(devs)-maxRows, 0))
+		end := scroll + maxRows
+		if end > len(devs) {
+			end = len(devs)
+		}
+		for i := scroll; i < end; i++ {
+			b.WriteString(" " + routerRow(devs[i], nameW) + "\n")
+		}
+		if scroll > 0 || end < len(devs) {
+			b.WriteString(" " + mutedStyle.Render(fmt.Sprintf("showing %d–%d of %d", scroll+1, end, len(devs))) + "\n")
+		}
+		b.WriteString(" " + mutedStyle.Render("RX/TX = Wi-Fi rate to and from the router in Mbps") + "\n")
+	}
+
+	if unnamed > 0 {
+		b.WriteString(" " + lipgloss.NewStyle().Bold(true).Foreground(colYellow).Render(fmt.Sprintf("%d unnamed device(s) are online. If you do not know one, change the Wi-Fi password in the router settings.", unnamed)) + "\n")
+	}
+	if isDefaultRouterPass(m.routerPass) {
+		b.WriteString(" " + lipgloss.NewStyle().Bold(true).Foreground(colYellow).Render("The router uses a default admin password. Change it in the router settings.") + "\n")
+	}
+
+	if len(m.routerData.Accounts) > 0 {
+		box := []string{sectionStyle.Render("ROUTER ACCOUNTS · web admin login")}
+		for _, a := range m.routerData.Accounts {
+			note := mutedStyle.Render("password status unknown")
+			if a.HasPassFlag {
+				if a.DefaultPass {
+					note = lipgloss.NewStyle().Bold(true).Foreground(colYellow).Render("default password")
+				} else {
+					note = greenBold.Render("password changed")
+				}
+			}
+			row := boldStyle.Render(pad(a.Name, 10)) + ",  " + note
+			if a.LastAt != "" {
+				when := a.LastAt
+				if len(when) > 19 {
+					when = when[:19]
+				}
+				from := ""
+				if a.LastIP != "" {
+					from = " from " + a.LastIP
+				}
+				if a.SignedIn {
+					row += mutedStyle.Render("  ·  ") + greenBold.Render("last login "+when+from)
+				} else {
+					row += mutedStyle.Render("  ·  last logout " + when + from)
+				}
+			}
+			box = append(box, row)
+		}
+		box = append(box, mutedStyle.Render(truncate("These are the accounts that can log in to the router web panel. The app checks the default password only for the account that is logged in now.", m.boxWidth())))
+		b.WriteString("\n " + boxStyle.Render(lipgloss.JoinVertical(lipgloss.Left, box...)) + "\n")
+	}
+
+	if len(m.routerData.Logins) > 0 {
+		box := []string{sectionStyle.Render("RECENT ADMIN LOGINS · router user log")}
+		for _, ev := range m.routerData.Logins {
+			when := ev.Time
+			if len(when) > 16 {
+				when = when[:16]
+			}
+			act := mutedStyle.Render(pad("logout", 6))
+			if ev.Action == "login" {
+				act = greenBold.Render(pad("login", 6))
+			}
+			user := ev.User
+			if user == "" {
+				user = "(unknown)"
+			}
+			from := strings.TrimSpace(ev.Terminal + " " + ev.IP)
+			box = append(box, mutedStyle.Render(pad(when, 16))+"  "+act+"  "+textStyle.Render(pad(user, 10))+"  "+mutedStyle.Render(from))
+		}
+		box = append(box, mutedStyle.Render(truncate("From the router user log. A login shows the account and the device IP that opened the admin page.", m.boxWidth())))
+		b.WriteString("\n " + boxStyle.Render(lipgloss.JoinVertical(lipgloss.Left, box...)) + "\n")
+	}
+
+	if len(m.routerData.Bands) > 0 {
+		box := []string{sectionStyle.Render("WI-FI TRAFFIC · router totals since it last started")}
+		for _, band := range m.routerData.Bands {
+			row := boldStyle.Render(pad(band.Name, 7)) +
+				mutedStyle.Render(" sent ") + textStyle.Render(pad(fmtBytes(band.SentBytes), 9)) +
+				mutedStyle.Render(" recv ") + textStyle.Render(pad(fmtBytes(band.RecvBytes), 9)) +
+				mutedStyle.Render(" now ") + textStyle.Render(fmt.Sprintf("↓%.2f ↑%.2f Mbps", band.DownMbps, band.UpMbps))
+			box = append(box, row)
+		}
+		box = append(box, mutedStyle.Render(truncate("sent = router to devices (download) · recv = devices to router (upload) · now = live sample over 2 s", m.boxWidth())))
+		b.WriteString("\n " + boxStyle.Render(lipgloss.JoinVertical(lipgloss.Left, box...)) + "\n")
+	}
+}
+
+func routerRow(d RouterDevice, nameW int) string {
+	name := d.Name
+	unnamed := name == ""
+	if unnamed {
+		name = "(unnamed)"
+	}
+	band := d.Band
+	if band == "" {
+		band = "—"
+	}
+	sig := "—"
+	if d.HasSignal {
+		sig = fmt.Sprintf("%d dBm", d.Signal)
+	}
+	rate := "—"
+	if d.HasRates && (d.RxRate > 0 || d.TxRate > 0) {
+		rate = fmt.Sprintf("%d/%d", d.RxRate, d.TxRate)
+	}
+	status := "offline"
+	if d.Online {
+		status = "online"
+		if d.Time != "" {
+			status += " " + d.Time
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("  ")
+	if unnamed {
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(colYellow).Render(pad(name, nameW)))
+	} else {
+		b.WriteString(nameStyle.Render(pad(name, nameW)))
+	}
+	b.WriteString("  " + textStyle.Render(pad(d.IP, wDevIP)))
+	b.WriteString("  " + mutedStyle.Render(pad(band, wDevBand)))
+	sigStyle := mutedStyle
+	if d.HasSignal {
+		c := colGreen
+		switch {
+		case d.Signal < -70:
+			c = colRed
+		case d.Signal < -60:
+			c = colYellow
+		}
+		sigStyle = lipgloss.NewStyle().Foreground(c)
+	}
+	b.WriteString("  " + sigStyle.Render(pad(sig, wDevSig)))
+	b.WriteString("  " + mutedStyle.Render(pad(rate, wDevRate)))
+	statStyle := mutedStyle
+	if d.Online {
+		statStyle = greenBold
+	}
+	b.WriteString("  " + statStyle.Render(pad(status, wDevStat)))
+	return b.String()
+}
+
+func fmtBytes(n uint64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2f GB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	}
+	return fmt.Sprintf("%d B", n)
+}
+
+// isDefaultRouterPass reports whether the login uses a common factory
+// password. The password itself is never shown.
+func isDefaultRouterPass(pw string) bool {
+	switch strings.ToLower(strings.TrimSpace(pw)) {
+	case "", "admin", "1234", "12345", "123456", "password", "admin123", "1234567890":
+		return true
+	}
+	return false
+}
+
 // ----- shared -----
 
 func (m model) boxWidth() int {
@@ -1554,6 +1922,13 @@ func (m model) helpLine() string {
 			boldStyle.Render("s")+mutedStyle.Render(" sweep subnet"),
 			boldStyle.Render("t")+mutedStyle.Render(" speed test"),
 			boldStyle.Render("o")+mutedStyle.Render(" open router"),
+		)
+	case tabRouter:
+		keys = append(keys,
+			boldStyle.Render("l")+mutedStyle.Render(" log in"),
+			boldStyle.Render("r")+mutedStyle.Render(" or ")+boldStyle.Render("enter")+mutedStyle.Render(" refresh"),
+			boldStyle.Render("o")+mutedStyle.Render(" router page"),
+			boldStyle.Render("↑/↓")+mutedStyle.Render(" scroll"),
 		)
 	case tabSurround:
 		keys = append(keys,
@@ -1584,7 +1959,7 @@ func (m model) helpLine() string {
 		}
 	}
 	keys = append(keys,
-		boldStyle.Render("1/2/3/4")+mutedStyle.Render(" tab"),
+		boldStyle.Render("1–5")+mutedStyle.Render(" tab"),
 		boldStyle.Render("r")+mutedStyle.Render(" rescan"),
 		boldStyle.Render("q")+mutedStyle.Render(" quit"),
 		mutedStyle.Render("auto 15s"),
@@ -1766,6 +2141,29 @@ func (m model) handlePromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.promptInput = ""
 			m.promptErr = ""
 			return m, nil
+		case promptRouterUser:
+			u := strings.TrimSpace(m.promptInput)
+			if u == "" {
+				m.promptErr = "Type the router admin username."
+				return m, nil
+			}
+			m.routerUser = u
+			m.promptMode = promptRouterPass
+			m.promptInput = ""
+			m.promptErr = ""
+			return m, nil
+		case promptRouterPass:
+			if m.promptInput == "" {
+				m.promptErr = "Type the router admin password."
+				return m, nil
+			}
+			m.routerPass = m.promptInput
+			m.promptActive = false
+			m.promptMode = promptPassword
+			m.promptInput = ""
+			m.promptErr = ""
+			cmd := m.startRouterFetch()
+			return m, cmd
 		case promptHiddenPass:
 			pw := m.promptInput
 			if pw != "" && len([]rune(pw)) < 8 {
@@ -1815,6 +2213,27 @@ func (m model) promptBox() string {
 	contentW := m.boxWidth()
 	var lines []string
 	switch m.promptMode {
+	case promptRouterUser:
+		gw := m.routerGateway()
+		if gw == "" {
+			gw = "router"
+		}
+		lines = append(lines, boldStyle.Render(truncate("Router admin login   (https://"+gw+")", contentW)))
+		lines = append(lines, mutedStyle.Render("Username  ")+greenBold.Render(m.promptInput)+mutedStyle.Render("▏"))
+		if m.promptErr != "" {
+			lines = append(lines, redBold.Render(truncate(m.promptErr, contentW)))
+		}
+		lines = append(lines, mutedStyle.Render("Enter next · Esc cancel · Backspace delete"))
+		lines = append(lines, mutedStyle.Render(truncate("PLDT ONT: user admin. The default password is 1234. Only log in to your own router.", contentW)))
+	case promptRouterPass:
+		lines = append(lines, boldStyle.Render(truncate("Router admin login   user: "+m.routerUser, contentW)))
+		masked := strings.Repeat("•", len([]rune(m.promptInput)))
+		lines = append(lines, mutedStyle.Render("Password  ")+greenBold.Render(masked)+mutedStyle.Render("▏"))
+		if m.promptErr != "" {
+			lines = append(lines, redBold.Render(truncate(m.promptErr, contentW)))
+		}
+		lines = append(lines, mutedStyle.Render("Enter log in · Esc cancel · Backspace delete · only for your own router"))
+		lines = append(lines, mutedStyle.Render(truncate("PLDT ONT: the default password is 1234. Change it after you log in.", contentW)))
 	case promptHiddenSSID:
 		lines = append(lines, boldStyle.Render(truncate("Connect to a hidden network   (name not broadcast)", contentW)))
 		lines = append(lines, mutedStyle.Render("Network name  ")+greenBold.Render(m.promptInput)+mutedStyle.Render("▏"))
